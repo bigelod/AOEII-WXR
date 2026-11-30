@@ -501,6 +501,229 @@ gate existed because `PC_INPUT.md` warns about `SendInput`, and the measurement
 shows `SetCursorPos` is a different case in VR mode. It now warps unconditionally
 and logs the fact once.
 
+### Table transform: defaults from the launcher, adjusted in a 3D menu
+
+Owner, 2026-11-29. The table is no longer a fixed geometry — it becomes a
+**transform with a saved default**, and the player can move it and then decide
+whether to keep that:
+
+- An **in-game menu drawn in our own 3D layer**, floating in space, offering:
+  - **Reset** to the position the player set in the launcher, and
+  - **Save** the current position and rotation as the new default.
+- **Recentre defines the origin.** `XrApi` positions are head-centred, so after
+  a WinlatorXR recentre `(0,0,0)` *is* the player's head. That makes the default
+  eye height an assumption rather than a measurement: **1.5 m** unless the
+  player says otherwise (the code currently uses 1.60 — the owner's 1.5 becomes
+  the default).
+- The launcher owns the **saved default** (it runs before the game and can edit
+  files safely — the sandbox is destroyed on exit, so nothing is locked). The
+  mod reads it, applies live adjustments, and on "save" writes back through the
+  same file.
+
+Treat the table as `{position xyz, yaw, scale}` in the room frame, with the
+geometry (`table_w`, `table_d`, `fov_y`) staying in the config as it is now.
+Rotation beyond yaw is deliberately out of scope: a tilted *table* stops being a
+table, and the owner's "grip with both hands rotates" gesture can map to yaw and
+scale only.
+
+Two things this forces, worth knowing before writing it:
+
+- **A free button.** The left menu button is spoken for (ESC), trigger and grip
+  are the pointer's, and the sticks scroll. Opening a menu needs either a chord
+  (both grips) or a radial sector — and both grips is already proposed for
+  rotate/zoom, so the chord is taken. That conflict needs the owner's decision.
+- **The menu must be readable at any head angle**, so it faces the player and
+  sits at a fixed distance from the *recentre origin*, not from the table —
+  otherwise moving the table moves the menu.
+
+### HUD panels: free-floating, individually adjustable, resettable in-game
+
+Owner, 2026-11-29. Stage 8, not built. Requirements as given:
+
+- HUD elements are lifted from the captured frame into **their own panels floating
+  around the player** — resource bar, command panel, minimap.
+- **Unlike the table, a panel is free in all six degrees**: any position, any
+  size, any angle. The player decides; there is no "correct" orientation to
+  enforce.
+- **Grip grabs a panel** and moves it.
+- **Not editable in the launcher.** Panels are reset to defaults from the
+  in-game view only — the launcher's job stays the table default.
+
+Three consequences worth having straight before it is built:
+
+- **It is nearly free in content terms.** The panels are sub-rectangles of the
+  texture we already have: a quad each, with per-panel UV bounds and its own
+  transform. No sprite work, no game state. That is why it belongs immediately
+  after the table rather than late.
+- **Grip needs a priority rule**, because grip is currently right-click and is
+  also slated to close radials and move the table. The clean ordering is the
+  same one the radials already need: **the ray tests surfaces, nearest hit
+  wins** — a panel under the ray means grip grabs *it* and suppresses the right
+  click; nothing under the ray means grip behaves as before. One rule, three
+  consumers.
+- **Persistence is mod-side, not launcher-side.** Panel transforms therefore
+  need their own file (or a section of one) that the mod both reads and writes,
+  and "reset to defaults" is simply discarding the player's stored values.
+  Worth deciding whether that save is immediate or only on an explicit save, as
+  with the table.
+
+And the known flaw, unchanged from the original plan: AoE2 draws its HUD *over*
+the world, so slicing the HUD out leaves those pixels in the table's strip. The
+ranked mitigations remain: a higher game resolution, cropping the table to the
+world region, or accepting it.
+
+### Hands: physical grabbing, not laser grabbing
+
+Owner, 2026-11-29, superseding the early "no hands in view" decision:
+
+- **Render basic 3D box hands** for the controllers.
+- **Grip grabs only when the hand is physically near an edge** of a panel or the
+  table. A laser pointed at something from across the room does not grab it.
+
+What this fixes and what it changes:
+
+- **It removes an ambiguity that was going to bite.** With a laser, grip has to
+  mean right-click, grab, and close-radial at once, and "which object did you
+  mean" is unknowable at a distance. Proximity answers it with the same
+  information a real hand would use.
+- **Pointing and manipulating become different gestures on different data**: the
+  ray (direction) drives the pointer; the hand (position) drives grabbing. Same
+  pose, two roles - do not blur them into one implementation.
+- **The edge rule is what makes it forgiving.** Grabbing anywhere on the table
+  would fight the pointer, which lives on the table's surface. An edge is
+  somewhere the pointer never wants to be, so the two gestures stop competing.
+- **Two hands near opposite edges** is the natural gesture for scale and yaw on
+  the table - so that falls out rather than needing its own mode.
+- **Hands are visible now**, which the original design avoided. Acceptable
+  because they are small boxes at the controller's real position, the grab rule
+  depends on the player seeing them, and in monocular there is no stereo cue to
+  make them look wrong.
+
+Cheap to settle on device: the proximity threshold (start at 10 cm), and whether
+hands are always drawn or only when something is in reach - always drawn is more
+predictable and costs two boxes.
+
+**Visual language, owner 2026-11-29:** the **active** hand is a gauntlet; the
+idle hand is a small ghost-like box (wireframe is acceptable). **Two gauntlets
+appear only during the two-handed rotate/zoom gesture.** So the hands double as
+the indicator of which hand owns the pointer - the same information the UI
+otherwise has to say in words, delivered for free.
+
+The draw-call saving from wireframing an idle hand is negligible at two boxes;
+the reason to do it is *legibility*, and it is worth being honest about that so
+nobody optimises it later for a reason that does not exist. Wireframe is
+`D3DRS_FILLMODE = D3DLINE`, a render state that the existing state block already
+restores.
+
+**Dominance and grabbing, owner 2026-11-29 - the state machine:**
+
+| Situation | Gauntlets shown | Laser |
+|---|---|---|
+| Two hands grabbing a table or panel | **both** | off |
+| **Dominant** hand grabbing | dominant only | **disabled** |
+| **Non-dominant** hand grabbing | **both** | off |
+| Nothing grabbed | last dominant hand | both pointers active |
+
+- **Dominant hand** = whichever hand last sent a real left click to the game. It
+  stays dominant until the *other* hand clicks, not until released - so it
+  persists across grabs.
+- **Laser pointer and sprite highlight stay live on both hands always**, whatever
+  the gauntlet state. The gauntlet says who is *acting*; the ray says who is
+  *aiming*, and those are different questions.
+- **The one exception:** while the dominant hand is grabbing, its laser is
+  disabled. Which also means the **cursor warp must stop while anything is
+  grabbed** - otherwise moving the table drags the game cursor across the map,
+  and the player watches a unit get selected by accident.
+
+Rule 3 is the subtle one and worth keeping: a *non-dominant* hand grabbing shows
+**both** gauntlets, because the grab is about to hand relevance to a hand that
+was not the actor - the visual says "both hands are in play now".
+
+### Combo bindings: modifiers, double click, radial menus
+
+Owner, 2026-11-29. Face buttons act as per-hand modifiers, which is the only way
+to get more than a handful of actions out of eight physical inputs:
+
+| Combo | Effect |
+|---|---|
+| **A + right trigger** | double click on the target unit |
+| **X + left trigger** | double click on the target unit |
+| **Y** (left hand) | open the radial menu on the left controller |
+| **B** (right hand) | open the radial menu on the right controller |
+
+Consequences that need to be designed rather than discovered:
+
+- **A double click is timing, not a message.** The game detects it by the
+  interval between two clicks, and every InputAPI click costs the runtime's own
+  50 ms press-and-release. So the pair has to be sent as two messages with a
+  measured gap, and that gap is a *tuning value to establish on device* — too
+  tight and they merge, too loose and the game reads two single clicks. It
+  cannot be guessed from the protocol.
+- **The modifier must gate the click type, not the pointer owner.** Holding A
+  while *the other* hand presses a trigger must not produce a double click: the
+  modifier belongs to the hand that owns the pointer, which is the same
+  single-owner rule as everything else here.
+- **Y and B are no longer free for anything else.** They were candidate bindings
+  for middle click and right click in the probe; in the mod they become the
+  radial triggers. That is consistent with the earlier plan of four radials on
+  the four face buttons, now two per hand exactly as the physical layout
+  suggests.
+- **A radial must not disturb the pointer.** Opening one should not steal the
+  cursor, and closing it should restore whatever the trigger did before - which
+  is the same "release every held key when a menu opens" discipline stage 9
+  already requires for the sticks.
+
+**Radial interaction, owner 2026-11-29 (supersedes the stick-only design):**
+
+- The **laser pointer works on the radial** and its hits **take priority over
+  game input**: a ray that meets the ring selects a sector instead of clicking
+  the world. This is the same rule as Stage 8's "the ray tests the HUD quads
+  too, nearest hit wins" - one surface list, not a special case.
+- **Or** the thumbstick selects and the trigger commits, for players who prefer
+  not to point. Both routes must resolve to *one* "chosen sector" value, so the
+  action is executed in one place; two parallel code paths is how a menu ends up
+  inconsistent between input methods.
+- **Closing:** the same Y/B button again, or **grip on that controller**.
+
+That last one is a real collision worth stating: grip is also "move the table".
+The rule has to be **modal - while a radial is open, grip closes it and does not
+move the table**. Accepting that costs nothing (the table can wait half a
+second) whereas letting one press do both would move the world under the menu.
+
+### Table manipulation: single grip moves, both grips scale and rotate
+
+Owner, 2026-11-29. This is the interaction spec, and it is continuous — the
+player will be adjusting the table constantly, so it has to be smooth rather
+than modal:
+
+| Gesture | Effect |
+|---|---|
+| **One grip** | **move the table** in the room (translate) |
+| **Two grips** | **zoom/size** and **rotate** it |
+
+Design consequences that matter more than the mapping itself:
+
+- **Work in deltas, never absolute positions.** On the frame a grip is pressed,
+  record the hand's position; afterwards apply the *change* to the table. An
+  absolute mapping makes the table jump to the hand the instant the button goes
+  down, which is the classic "grab" bug and is very unpleasant in VR.
+- **Both grips: scale from hand separation, yaw from the angle between the
+  hands.** Compute both from the same pair each frame, using the ratio and angle
+  *change* since the grab. Clamp the scale — a table scaled to zero is
+  unrecoverable without a reset, which is a good argument for the reset option
+  existing at all.
+- **Yaw only, no tilt.** Two hands can express pitch and roll as well; refuse
+  both. A tilted table stops reading as a table, and it also breaks the
+  ray-to-table maths in a way that would be blamed on the pointer.
+- **One owner at a time, like the pointer.** A table being moved by one hand
+  must not be yawed by the other; the second grip starting while a single-grip
+  move is active should either be ignored or end the move cleanly, and that
+  choice should be made once and written down.
+- **Grip is also "deselect the unit"** in the earlier control plan. That
+  collision needs resolving: either deselect happens on grip *release with no
+  movement*, or it moves to a radial sector. Do not let a short grip press
+  both deselect and nudge the table.
+
 ### Design settled: pointer position by warp, actions by InputAPI, menus flat
 
 Owner, 2026-11-29, and this is the split to build:

@@ -7,10 +7,10 @@
 //
 // Controller buttons from the packet drive InputAPI messages:
 //
-//   A -> M,TFFFF   left click
-//   B -> M,FTFFF   right click
-//   Y -> M,FFTFF   middle click
-//   X -> M,FFFTF   scroll up, 500 ms later M,FFFFT  scroll down
+//   A -> M,true,false,false,false,false   left click
+//   B -> M,false,true,false,false,false   right click
+//   Y -> M,false,false,true,false,false   middle click
+//   X -> M,false,false,false,true,false   scroll up, 500 ms later M,false,false,false,false,true  scroll down
 //
 // The same keys on a physical keyboard do the same thing, so this can be
 // exercised on a desktop too. Everything goes to D:\mousetest.txt, blanked at
@@ -34,6 +34,7 @@ SOCKET g_rx = INVALID_SOCKET;
 SOCKET g_tx = INVALID_SOCKET;
 char g_buttons[32] = {0};
 long g_packets = 0;
+DWORD g_lastSend = 0;
 bool g_prev[4] = {false, false, false, false};  // A, B, X, Y
 bool g_connected = false;
 
@@ -93,6 +94,7 @@ bool SendTo(USHORT port, const char* line) {
 }
 
 void SendInputApi(const char* msg, const char* what) {
+  g_lastSend = GetTickCount();
   const bool ok = SendTo(7728, msg);
   Log("INPUTAPI %-13s %s %s", what, msg, ok ? "" : "  <-- SEND FAILED");
   if (g_status) {
@@ -104,9 +106,9 @@ void SendInputApi(const char* msg, const char* what) {
 }
 
 void DoScrollPair() {
-  SendInputApi("M,FFFTF", "scroll up");
+  SendInputApi("M,false,false,false,true,false", "scroll up");
   Sleep(500);
-  SendInputApi("M,FFFFT", "scroll down");
+  SendInputApi("M,false,false,false,false,true", "scroll down");
 }
 
 DWORD WINAPI ScrollThread(LPVOID) {
@@ -116,11 +118,11 @@ DWORD WINAPI ScrollThread(LPVOID) {
 
 void OnButton(const char* which) {
   if (_stricmp(which, "A") == 0) {
-    SendInputApi("M,TFFFF", "left click");
+    SendInputApi("M,true,false,false,false,false", "left click");
   } else if (_stricmp(which, "B") == 0) {
-    SendInputApi("M,FTFFF", "right click");
+    SendInputApi("M,false,true,false,false,false", "right click");
   } else if (_stricmp(which, "Y") == 0) {
-    SendInputApi("M,FFTFF", "middle click");
+    SendInputApi("M,false,false,true,false,false", "middle click");
   } else if (_stricmp(which, "X") == 0) {
     HANDLE t = CreateThread(NULL, 0, ScrollThread, NULL, 0, NULL);
     if (t) CloseHandle(t);
@@ -166,7 +168,23 @@ void HandlePacket(char* buf) {
 
   if (strcmp(g_buttons, tok) != 0) {
     strncpy_s(g_buttons, sizeof(g_buttons), tok, _TRUNCATE);
-    Log("XrAPI buttons=%s", g_buttons);
+
+    // 3-6 and 14-17 are THUMBSTICK DIRECTIONS, held booleans - confirmed in
+    // the XrApi UDP Tester (Form1.cs). They are the map-scroll input, and they
+    // arrive as state, so nothing has to be pulsed.
+    char sticks[64] = "";
+    if (Btn(g_buttons, 5)) lstrcatA(sticks, "L-UP ");
+    if (Btn(g_buttons, 6)) lstrcatA(sticks, "L-DOWN ");
+    if (Btn(g_buttons, 3)) lstrcatA(sticks, "L-LEFT ");
+    if (Btn(g_buttons, 4)) lstrcatA(sticks, "L-RIGHT ");
+    if (Btn(g_buttons, 16)) lstrcatA(sticks, "R-UP ");
+    if (Btn(g_buttons, 17)) lstrcatA(sticks, "R-DOWN ");
+    if (Btn(g_buttons, 14)) lstrcatA(sticks, "R-LEFT ");
+    if (Btn(g_buttons, 15)) lstrcatA(sticks, "R-RIGHT ");
+
+    Log("XrAPI buttons=%s%s%s", g_buttons,
+        sticks[0] ? "  sticks: " : "", sticks);
+    if (g_status) SetWindowTextA(g_status, sticks[0] ? sticks : "sticks centred");
   }
 
   const bool a = Btn(g_buttons, kBtnA);
@@ -247,14 +265,31 @@ void SetupXrApi() {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  // The receive side: an injected click landing on this panel. Without this the
+  // probe can only prove it SENT a message, never that a click happened - which
+  // is the thing under test.
+  if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
+      msg == WM_MOUSEWHEEL) {
+    const int x = (int)(short)LOWORD(lp);
+    const int y = (int)(short)HIWORD(lp);
+
+    const DWORD now = GetTickCount();
+    const DWORD since = g_lastSend ? (now - g_lastSend) : 0xFFFFFFFF;
+    const bool afterOurs = g_lastSend && since < 1500;
+
+    if (msg == WM_MOUSEWHEEL) {
+      Log("RECEIVED wheel %+d  %s", (int)(short)HIWORD(wp),
+          afterOurs ? "<- from our INPUTAPI message" : "<- NOT from us");
+    } else {
+      Log("RECEIVED %s click at (%d,%d)  %s",
+          msg == WM_LBUTTONDOWN ? "LEFT"
+                                : (msg == WM_RBUTTONDOWN ? "RIGHT" : "MIDDLE"),
+          x, y, afterOurs ? "<- from our INPUTAPI message" : "<- NOT from us");
+    }
+    return 0;
+  }
+
   switch (msg) {
-    case WM_KEYDOWN:
-      if (wp == 'A' || wp == 'B' || wp == 'X' || wp == 'Y') {
-        char k[2] = {(char)wp, 0};
-        Log("KEY %c", k[0]);
-        OnButton(k);
-      }
-      return 0;
     case WM_TIMER:
       // MODE_VR = 1, MODE_3D = 0, FOV 104.5 - the mode the mod ships in. This
       // is what makes the runtime suppress its own mouse, which is why the
@@ -277,9 +312,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
   g_tx = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 
   // Log path: D:\mousetest.txt when D: exists, else beside the exe.
-  if (GetFileAttributesA("D:\\") != INVALID_FILE_ATTRIBUTES) {
-    lstrcpynA(g_logPath, "D:\\mousetest.txt", MAX_PATH);
-  } else {
+  // Always beside the exe. A container can have a D: that exists but points
+  // somewhere the player cannot find, and an earlier build preferred it - which
+  // is exactly how a log goes missing. The exe's own folder is the one place
+  // that is always visible and always where the files were put.
+  {
     char module[MAX_PATH] = {0};
     GetModuleFileNameA(NULL, module, MAX_PATH);
     char* slash = strrchr(module, '\\');
@@ -313,19 +350,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
                            NULL, inst, NULL);
   if (!f) return 1;
 
-  g_status = CreateWindowA("STATIC", "waiting for XrApi packets...",
-                           WS_CHILD | WS_VISIBLE, 24, 20, SW - 48, 40, f, NULL,
-                           inst, NULL);
 
-  g_log = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", "",
-                          WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
-                              ES_READONLY | ES_AUTOVSCROLL,
-                          24, 70, SW - 48, SH - 110, f, NULL, inst, NULL);
 
   SetupXrApi();
-  Log("A=left  B=right  Y=middle  X=scroll up+down (500 ms apart)");
-  Log("this client sends MODE_VR=1, so the runtime's own mouse is suppressed");
-  Log("close with Alt+F4");
+  Log("A=left B=right Y=middle X=scroll up+down; close with Alt+F4");
 
   SetTimer(f, 1, 16, NULL);
   ShowWindow(f, SW_SHOW);

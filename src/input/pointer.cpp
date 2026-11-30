@@ -1,6 +1,10 @@
 #include "pointer.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <windows.h>
+#include <stdio.h>
 #include <math.h>
 
 #include "../log.h"
@@ -31,6 +35,66 @@ void RotateByQuat(const float q[4], float x, float y, float z, float out[3]) {
 
 bool Pressed(const XrState& st, int i) {
   return i >= 0 && i < st.buttonCount && st.buttons[i] == 'T';
+}
+
+// InputAPI click, verified on device 2026-11-29: the message form is
+// comma-separated true/false, NOT the T/F run the documentation shows -
+// XrVersion05 parses each field with Boolean.parseBoolean, which is false for
+// "T". With the T/F form the runtime sets every button to false and the click
+// silently does nothing.
+//
+// One socket reused; the runtime injects at the current pointer, so this must
+// be paired with the warp above, position first.
+// InputAPI key message. X11 keycodes are physical positions (XKeycode.cs),
+// not ASCII: H is 43, not 72.
+void SendKey(int x11) {
+  static SOCKET sock = INVALID_SOCKET;
+  static bool wsa = false;
+  if (!wsa) {
+    wsa = true;
+    WSADATA d;
+    WSAStartup(MAKEWORD(2, 2), &d);
+    sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  }
+  if (sock == INVALID_SOCKET) return;
+
+  char msg[16];
+  _snprintf_s(msg, sizeof(msg), _TRUNCATE, "K,%d", x11);
+
+  sockaddr_in to;
+  ZeroMemory(&to, sizeof(to));
+  to.sin_family = AF_INET;
+  to.sin_port = htons(7728);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  const bool ok = sendto(sock, msg, (int)strlen(msg), 0, (sockaddr*)&to,
+                         sizeof(to)) != SOCKET_ERROR;
+  Log("inputapi: key %d %s", x11, ok ? "sent" : "FAILED");
+}
+
+void SendClick(bool right) {
+  static SOCKET sock = INVALID_SOCKET;
+  static bool wsa = false;
+  if (!wsa) {
+    wsa = true;
+    WSADATA d;
+    WSAStartup(MAKEWORD(2, 2), &d);
+    sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  }
+  if (sock == INVALID_SOCKET) return;
+
+  const char* msg = right ? "M,false,true,false,false,false"
+                          : "M,true,false,false,false,false";
+
+  sockaddr_in to;
+  ZeroMemory(&to, sizeof(to));
+  to.sin_family = AF_INET;
+  to.sin_port = htons(7728);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+  const bool ok = sendto(sock, msg, (int)strlen(msg), 0, (sockaddr*)&to,
+                         sizeof(to)) != SOCKET_ERROR;
+  Log("inputapi: %s click %s", right ? "RIGHT" : "LEFT",
+      ok ? "sent" : "FAILED");
 }
 
 // Drive the game cursor to our point.
@@ -82,6 +146,40 @@ void PointerUpdate() {
     active = 1;
   else if (lDown)
     active = 0;
+
+  // Trigger, first pass: click wherever the pointer currently is. Position is
+  // warped above, so the pair is "warps, then clicks" - the runtime injects at
+  // the current pointer, not at any position we send.
+  //
+  // The owner's full mapping (right click with a unit selected, left click on
+  // UI or with nothing selected) needs game state we do not read yet, so this
+  // deliberately does the simple, provable thing first.
+  static bool prevTrigger = false;
+  const bool trigger = Pressed(st, 18) || Pressed(st, 7);  // R or L trigger
+  if (trigger && !prevTrigger) {
+    DriveGameCursor(g_hit.px, g_hit.py);  // position first, then click
+    SendClick(false);                     // left click
+  }
+  prevTrigger = trigger;
+
+  // Grip, first pass: right click. The table-move and radial gestures will
+  // claim grip later, which is why this is deliberately its own edge rather
+  // than being folded into the trigger's.
+  static bool prevGrip = false;
+  const bool grip = Pressed(st, 12) || Pressed(st, 0);  // R or L grip
+  if (grip && !prevGrip) {
+    DriveGameCursor(g_hit.px, g_hit.py);
+    SendClick(true);                      // right click
+  }
+  prevGrip = grip;
+
+  // Right stick click -> H (go to Town Center). Index 13 is the right stick
+  // button; 14-17 are its directions. X11 keycode 43 is H (Xc keycodes are
+  // physical positions, not ASCII).
+  static bool prevStickClick = false;
+  const bool stickClick = Pressed(st, 13);
+  if (stickClick && !prevStickClick) SendKey(43);
+  prevStickClick = stickClick;
 
   const XrPose& hand = active ? st.right : st.left;
   const TableGeom& t = Table();

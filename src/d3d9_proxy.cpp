@@ -57,6 +57,9 @@ PFN_CreateDevice g_realCreateDevice = NULL;
 PFN_Present g_realPresent = NULL;
 PFN_Reset g_realReset = NULL;
 
+bool g_passive = false;  // logging only: no hooks, no VR, no drawing
+bool g_nohooks = false;  // active, but WITHOUT the input hooks
+bool g_nodraw = false;   // active, but WITHOUT our drawing
 bool g_probe = true;  // S3: draw a visible rectangle. See ReadFlags().
 long g_presents = 0;
 
@@ -72,6 +75,22 @@ bool PatchSlot(void* iface, int index, void* replacement, void** original) {
   vtbl[index] = replacement;
   VirtualProtect(&vtbl[index], sizeof(void*), old, &old);
   return true;
+}
+
+// Serialise patching, because check-then-act on a vtable is a race with teeth:
+// Dd7to9 creates more than one IDirect3D9 (measured: two Direct3DCreate9 calls
+// 140 ms apart), and if two instances share a vtable, a second thread can read
+// OUR hook out of the slot and store it as "the original". Hooked_CreateDevice
+// then calls itself until the stack dies - 128 KB of identical lines in one
+// measured log. The check must happen inside the lock, not before it.
+CRITICAL_SECTION& PatchLock() {
+  static CRITICAL_SECTION cs;
+  static bool once = []() {
+    InitializeCriticalSection(&cs);
+    return true;
+  }();
+  (void)once;
+  return cs;
 }
 
 // ---------------------------------------------------------------- backbuffer
@@ -199,11 +218,13 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
 
   // The ray, onto the table, to a pixel. Runs before the draw so the
   // crosshair and the game cursor are one frame old at worst.
+  if (!g_passive) {
   wxr::PointerUpdate();
 
   // Stage 6a: the frame is taken into our own texture and drawn back by us.
   // Identical image on purpose - this proves the machinery, not the tabletop.
   wxr::CompositeDraw(self);
+  }
 
   // ---------------------------------------------------------------- sync pixel
   //
@@ -288,6 +309,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
   // unconditionally would be worse than either: PatchSlot would record our own
   // hook as the "original" and the first Present would recurse until the stack
   // died.
+  EnterCriticalSection(&PatchLock());
   void** vtbl = *(void***)*out;
   if (vtbl[kIDirect3DDevice9_Present] != (void*)&Hooked_Present) {
     const bool p = PatchSlot(*out, kIDirect3DDevice9_Present,
@@ -300,6 +322,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
   } else {
     wxr::LogV("device hooks: already installed on this vtable");
   }
+  LeaveCriticalSection(&PatchLock());
 
   wxr::CompositeCreate(*out);
   LogBackbuffer(*out, "after CreateDevice");
@@ -435,17 +458,17 @@ void ReportWrapper() {
   const bool haveDdraw =
       GetFileAttributesA(ddraw) != INVALID_FILE_ATTRIBUTES;
 
-  wxr::Log("cnc-ddraw: ddraw.dll=%s ini=%s renderer=%s",
-           haveDdraw ? "present" : "MISSING",
-           found[0] ? found : "none",
-           renderer[0] ? renderer : "unset");
-
-  if (!haveDdraw) {
-    wxr::Log("WARNING: no ddraw.dll beside the exe. Without cnc-ddraw there "
-             "is no D3D9 device to hook and nothing below will run.");
-  } else if (renderer[0] && _stricmp(renderer, "direct3d9") != 0) {
-    wxr::Log("WARNING: cnc-ddraw renderer is '%s', not 'direct3d9'. Only the "
-             "direct3d9 renderer creates a device we can hook.", renderer);
+  // The container supplies the DirectDraw -> D3D9 layer: Dd7to9 is WinlatorXR's
+  // default for pre-DX8 titles, and on the headset it IS what calls
+  // Direct3DCreate9. So a local ddraw.dll is not expected, and shipping one is
+  // actively harmful - two wrappers competing for DirectDrawCreate is what
+  // crashed age2_x1.exe in 130 ms. Report the facts, warn about nothing.
+  if (haveDdraw) {
+    wxr::Log("ddraw: local ddraw.dll PRESENT (%s) - remove it; the container's "
+             "Dd7to9 should be the only wrapper",
+             renderer[0] ? renderer : "renderer unset");
+  } else {
+    wxr::Log("ddraw: no local wrapper - expecting the container's Dd7to9");
   }
 }
 
@@ -464,7 +487,7 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
   // Stage 4: the XrApi client starts here, not in DllMain - this is the first
   // moment we are called outside the loader lock, and it is early enough to
   // catch every frame.
-  wxr::XrInit();
+  if (!g_passive) wxr::XrInit();
 
   static PFN_Direct3DCreate9 real = NULL;
   if (!real) real = (PFN_Direct3DCreate9)RealProc("Direct3DCreate9");
@@ -476,6 +499,7 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
 
   // Same slot guard as on the device, and for the same reason: idempotent when
   // the vtable is shared, correct if it is not, and never re-entrant.
+  EnterCriticalSection(&PatchLock());
   void** vtbl = *(void***)d3d;
   if (vtbl[kIDirect3D9_CreateDevice] != (void*)&Hooked_CreateDevice) {
     const bool ok = PatchSlot(d3d, kIDirect3D9_CreateDevice,
@@ -486,8 +510,9 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
       wxr::Log("FATAL: could not hook CreateDevice - we will never see the "
                "device");
   } else {
-    wxr::LogV("IDirect3D9::CreateDevice already hooked");
+    wxr::LogV("IDirect3D9::CreateDevice already hooked (shared vtable)");
   }
+  LeaveCriticalSection(&PatchLock());
   return d3d;
 }
 
@@ -564,9 +589,36 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
       // file exists, so the shipped default behaviour is unchanged - and the
       // call count still answers "does the game read the cursor this way?"
       // without anyone creating a file.
-      wxr::CursorHookInstall();
-      wxr::IntroSkipInit();
-      wxr::MsgHookInstall();
+      // Passive mode: log only. Used by the launcher's "un-modded" option so a
+      // crash still produces a log - the difference between "the game failed"
+      // and "we cannot tell why it failed".
+      char passivePath[MAX_PATH];
+      _snprintf_s(passivePath, sizeof(passivePath), _TRUNCATE,
+                  "%s\\aoe2wxr_passive.txt", wxr::ModuleDir());
+      g_passive = GetFileAttributesA(passivePath) != INVALID_FILE_ATTRIBUTES;
+
+      char flagPath[MAX_PATH];
+      _snprintf_s(flagPath, sizeof(flagPath), _TRUNCATE,
+                  "%s\\aoe2wxr_nohooks.txt", wxr::ModuleDir());
+      g_nohooks = GetFileAttributesA(flagPath) != INVALID_FILE_ATTRIBUTES;
+      _snprintf_s(flagPath, sizeof(flagPath), _TRUNCATE,
+                  "%s\\aoe2wxr_nodraw.txt", wxr::ModuleDir());
+      g_nodraw = GetFileAttributesA(flagPath) != INVALID_FILE_ATTRIBUTES;
+
+      if (g_passive) {
+        wxr::Log("PASSIVE mode: logging only - no input hooks, no XrApi, no "
+                 "drawing, no MODE_VR packet");
+      } else if (g_nohooks) {
+        // Bisect flag: keeps XrApi and drawing, skips the three IAT hook
+        // installs. If the game survives with this and dies without it, an IAT
+        // write is the fault - the prime suspect for age2_x1, a repacked exe.
+        wxr::Log("HOOKS DISABLED by aoe2wxr_nohooks.txt - XrApi and drawing "
+                 "still active");
+      } else {
+        wxr::CursorHookInstall();
+        wxr::IntroSkipInit();
+        wxr::MsgHookInstall();
+      }
       wxr::Log("waiting for Direct3DCreate9");
       break;
     case DLL_PROCESS_DETACH:

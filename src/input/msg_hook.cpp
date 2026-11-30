@@ -164,9 +164,27 @@ SHORT WINAPI Hooked_GetAsyncKeyState(int vk) {
   return r;
 }
 
+struct Pulse {
+  int vk;
+  int left;
+};
+Pulse g_pulses[8] = {0};
+
 BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
   const BOOL r = g_realGetKeyboardState ? g_realGetKeyboardState(out) : FALSE;
-  if (r && out) MouseProbeOnKeyboardState(out);
+  // Overlay any keys we are holding. Done after the real call, so ours wins,
+  // and we report success even if the real call failed: on WinlatorXR the game
+  // window is frequently not the foreground window, GetKeyboardState returns
+  // FALSE, and the game would otherwise read an empty array.
+  if (out) {
+    for (int i = 0; i < 8; ++i) {
+      if (g_pulses[i].left > 0) {
+        out[g_pulses[i].vk & 0xFF] = 0x80;
+        --g_pulses[i].left;
+      }
+    }
+    MouseProbeOnKeyboardState(out);
+  }
   if (r && out && Verbose()) {
     // Only the keys a game of this era actually binds, so the line stays
     // readable. Bit 0x80 = held.

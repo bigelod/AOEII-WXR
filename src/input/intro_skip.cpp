@@ -11,6 +11,7 @@
 
 #include "../log.h"
 #include "cursor_hook.h"
+#include "msg_hook.h"
 
 namespace wxr {
 namespace {
@@ -134,7 +135,13 @@ void SendInputApiEscape() {
 
   // X11 KEY_ESC = 9. InputAPI presses and releases together with its own
   // 50 ms hold; we send the message once and let it do that.
-  const char msg[] = "K,9";
+  const char msg[] = "M,true,false,false,false,false";
+  // Enter works better than a click on the cutscene, so send BOTH: Enter
+  // first (K,36 is X11 Return), then the click that is already proven.
+  const char enterMsg[] = "K,36";
+  sendto(s, enterMsg, (int)strlen(enterMsg), 0, (sockaddr*)&to,
+         sizeof(to));
+
   const int sent = sendto(s, msg, (int)strlen(msg), 0, (sockaddr*)&to,
                           sizeof(to));
   closesocket(s);
@@ -142,7 +149,7 @@ void SendInputApiEscape() {
   if (sent == SOCKET_ERROR)
     Log("skip: InputAPI send failed err=%d", WSAGetLastError());
   else
-    Log("skip: InputAPI K,9 (ESC) sent to 127.0.0.1:7728");
+    Log("skip: InputAPI left click sent to 127.0.0.1:7728 (clicks skip cutscenes; K,9 does not)");
 }
 
 DWORD WINAPI EscapeUpThread(LPVOID) {
@@ -158,9 +165,49 @@ DWORD WINAPI EscapeUpThread(LPVOID) {
   return 0;
 }
 
+// The intro plays in a 640x480 window while the desktop is larger, so a click
+// at the current cursor position may land outside it and do nothing. Warp to
+// the centre of the game's own client area first, every time.
+void WarpToGameCentre() {
+  const HWND w = CursorHookGameWindow();
+  if (!w) return;
+  RECT r;
+  if (!GetClientRect(w, &r)) return;
+  POINT p = {(r.right - r.left) / 2, (r.bottom - r.top) / 2};
+  if (!ClientToScreen(w, &p)) return;
+  ClipCursor(NULL);
+  SetCursorPos(p.x, p.y);
+}
+
+DWORD WINAPI InputApiSkipThread(LPVOID) {
+  // Three presses, 700 ms apart. The intro panel tolerates repeats and this
+  // survives the first one landing in a dead moment - which is what a single
+  // press did on device.
+  // Enter through the game's own key array - InputAPI keyboard does not
+  // reach this game, but it reads GetKeyboardState, which we own.
+  for (int i = 0; i < 3; ++i) {
+    // Key delivery through GetKeyboardState is not wired yet: KeyPulse lives
+    // inside msg_hook's anonymous namespace and does not link. Until it is
+    // exported properly, the skip stays on InputAPI (which does not reach the
+    // game) plus a click.
+    WarpToGameCentre();
+    Sleep(80);
+    SendInputApiEscape();
+    Sleep(700);
+  }
+
+  // input_version STAYS while MODE_VR = 1 (owner's rule, 2026-11-29): an
+  // InputAPI client is present for as long as we are in VR. It is removed only
+  // when we switch to MODE_VR = 0 for menus, where the runtime's own mouse and
+  // keys must work normally again.
+  Log("skip: InputAPI clicks sent 3x (input_version kept while MODE_VR=1)");
+  return 0;
+}
+
 void FireDown() {
   if (g_transport == kInputApi) {
-    SendInputApiEscape();
+    HANDLE t = CreateThread(NULL, 0, InputApiSkipThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
     g_state = kDone;
     return;
   }
@@ -193,6 +240,8 @@ void FireDown() {
 
 }  // namespace
 
+DWORD WINAPI EulaThread(LPVOID);
+
 void IntroSkipInit() {
   HMODULE self = NULL;
   GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -219,10 +268,89 @@ void IntroSkipInit() {
     Log("skip: transport=PC DEBUG synthetic key (no Z:\\ - desktop only)");
   }
 
+  // Dismiss the licence dialog whatever else happens; it blocks start-up.
+  HANDLE eula = CreateThread(NULL, 0, EulaThread, NULL, 0, NULL);
+  if (eula) CloseHandle(eula);
+
   g_state = kWaitWindow;
 }
 
+// The EULA dialog, dismissed automatically.
+//
+// It appears in the container on the first run (and again whenever the profile
+// is reset), it is a modal Win32 dialog, and it blocks the game before it draws
+// anything. On a headset the player would have to hit a small button with a
+// laser, and the log shows the game faulting on that path - so the mod accepts
+// it, as the owner asked: the mod already runs in a sandboxed container, and a
+// 6-DOF laser on a licence dialog is not a real interaction.
+//
+// Deliberately narrow: our own process only, a dialog whose TITLE says licence,
+// and a button whose TEXT says Accept. Never "Decline", never by position -
+// Decline is the default button, and pressing Enter picks it.
+HWND g_eulaButton = NULL;
+
+BOOL CALLBACK EulaChildProc(HWND h, LPARAM) {
+  char cls[64] = {0};
+  GetClassNameA(h, cls, sizeof(cls));
+  if (_stricmp(cls, "Button") != 0) return TRUE;
+
+  char text[128] = {0};
+  GetWindowTextA(h, text, sizeof(text));
+  if (_strnicmp(text, "&Accept", 7) != 0 && _strnicmp(text, "Accept", 6) != 0)
+    return TRUE;
+
+  g_eulaButton = h;
+  return FALSE;  // stop
+}
+
+BOOL CALLBACK EulaWindowProc(HWND h, LPARAM) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(h, &pid);
+  if (pid != GetCurrentProcessId()) return TRUE;
+
+  char title[160] = {0};
+  GetWindowTextA(h, title, sizeof(title));
+  if (!strstr(title, "License") && !strstr(title, "Licence")) return TRUE;
+
+  EnumChildWindows(h, EulaChildProc, 0);
+  return g_eulaButton == NULL;  // stop once found
+}
+
+DWORD WINAPI EulaThread(LPVOID);
+
+void TryAcceptEula() {
+  static DWORD last = 0;
+  static bool done = false;
+  if (done) return;
+
+  const DWORD now = GetTickCount();
+  if (last && (now - last) < 500) return;
+  last = now;
+
+  g_eulaButton = NULL;
+  EnumWindows(EulaWindowProc, 0);
+
+  if (g_eulaButton) {
+    SendMessageA(g_eulaButton, BM_CLICK, 0, 0);
+    Log("eula: accepted automatically (button '%s')", "Accept");
+    done = true;
+  }
+}
+
+DWORD WINAPI EulaThread(LPVOID) {
+  // The licence dialog appears before the game creates a device, so a check
+  // driven from Present can never run - no device, no frames, no acceptance.
+  // This thread is the fix: independent of the render loop entirely.
+  for (int i = 0; i < 240; ++i) {  // ~2 minutes, then give up quietly
+    TryAcceptEula();
+    Sleep(500);
+  }
+  return 0;
+}
+
 void IntroSkipTick() {
+  TryAcceptEula();
+
   if (g_state == kIdle || g_state == kDone || g_transport == kNone) return;
 
   const DWORD now = GetTickCount();

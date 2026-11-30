@@ -130,7 +130,10 @@ if (Test-Path $real) {
 # --- report the rest of the stack, since our DLL alone does nothing
 Write-Host ""
 Write-Host "stack check in $GameDir"
-foreach ($n in @('ddraw.dll', 'd3d9_real.dll')) {
+# DirectDraw -> D3D9 is DxWrapper's Dd7to9, the same layer the container uses.
+# A game-folder ddraw.dll is its STUB, and dxwrapper.ini must carry
+# FullscreenWindowMode under [d3d9] - see Release\Deployables\README.txt.
+foreach ($n in @('ddraw.dll', 'dxwrapper.dll', 'd3d9_real.dll')) {
   $p = Join-Path $GameDir $n
   if (Test-Path $p) { Write-Host "  [ok]      $n" }
   else              { Write-Host "  [missing] $n" -ForegroundColor Yellow }
@@ -139,21 +142,18 @@ foreach ($n in @('ddraw.dll', 'd3d9_real.dll')) {
 # Either config name satisfies cnc-ddraw, and ddraw.ini wins when both exist.
 # Listing both as required produced a false 'missing' - the exact pattern that
 # already cost one wrong diagnosis in this project.
-$cfg = @('ddraw.ini', 'cnc-ddraw.ini') |
-       Where-Object { Test-Path (Join-Path $GameDir $_) }
+$cfg = @('dxwrapper.ini') | Where-Object { Test-Path (Join-Path $GameDir $_) }
 if ($cfg) {
   Write-Host "  [ok]      config: $($cfg -join ', ')  (ddraw.ini wins if both)"
 } else {
-  Write-Host "  [missing] no ddraw.ini or cnc-ddraw.ini" -ForegroundColor Yellow
+  Write-Host "  [missing] no dxwrapper.ini (Dd7to9 windowing config)" -ForegroundColor Yellow
 }
 
-if (Test-Path (Join-Path $GameDir 'ddraw.dll')) {
-  $dv = (Get-Item (Join-Path $GameDir 'ddraw.dll')).VersionInfo.FileVersion
-  Write-Host "  cnc-ddraw $dv"
-  if ($dv -match '^1\.1\.4') {
-    Write-Host "  ERROR: the 1.1.4.x lineage has NO Direct3D 9 renderer." -ForegroundColor Red
-    Write-Host "         renderer=direct3d9 is ignored silently and we never load." -ForegroundColor Red
-  }
+if (Test-Path (Join-Path $GameDir 'dxwrapper.dll')) {
+  $dv = (Get-Item (Join-Path $GameDir 'dxwrapper.dll')).VersionInfo.FileVersion
+  Write-Host "  dxwrapper $dv  (Dd7to9: expect CreateDevice windowed=1 in our log)"
+} else {
+  Write-Host "  [missing] dxwrapper.dll - install DxWrapper's Dd7to9 (see Deployables\README.txt)" -ForegroundColor Yellow
 }
 Write-Host ""
 Write-Host "After the run, read $GameDir\aoe2wxr.log"

@@ -1,6 +1,7 @@
 #include "composite.h"
 
 #include <windows.h>
+#include <stdio.h>
 #include <math.h>
 
 #include "../log.h"
@@ -125,8 +126,22 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
 
   // Save EVERYTHING we are about to touch, and put it back afterwards: the
   // game's next frame is drawn into this same device.
+  // State block per frame is a full device snapshot, and under Box64 that is
+  // emulated x86 calling DXVK for every state slot. Measured cost: the game's
+  // frame loop starved badly enough that the intro never advanced in active
+  // mode while passive reached the menu in 9 s. So it is OPT-IN now:
+  // aoe2wxr_stateblock.txt restores the conservative behaviour.
+  static bool useStateBlock = -1;
+  if (useStateBlock < 0) {
+    char f[MAX_PATH];
+    _snprintf_s(f, sizeof(f), _TRUNCATE, "%s\\aoe2wxr_stateblock.txt",
+                wxr::ModuleDir());
+    useStateBlock = GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+    Log("composite: per-frame state block %s", useStateBlock ? "ON" : "OFF");
+  }
+
   IDirect3DStateBlock9* sb = NULL;
-  dev->CreateStateBlock(D3DSBT_ALL, &sb);
+  if (useStateBlock) dev->CreateStateBlock(D3DSBT_ALL, &sb);
 
   dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
 
@@ -351,6 +366,18 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
           "table=%.2fx%.2f y=%.2f z=%.2f..%.2f fovY=%.0f",
           eye[0], eye[1], eye[2], zx, zy, zz, t.tableW, t.tableD, t.tableY, z0, z1,
           t.fovY);
+    }
+
+    // Camera heartbeat. "The table does not follow my head" is a question this
+    // answers directly: if q changes and fwd does not, the maths is wrong; if q
+    // does not change, the pose is not arriving. Once a second, verbose only.
+    static DWORD lastCam = 0;
+    const DWORD nowMs = GetTickCount();
+    if (Verbose() && (nowMs - lastCam) > 1000) {
+      lastCam = nowMs;
+      Log("camera: q=(%.3f,%.3f,%.3f,%.3f) fwd=(%.3f,%.3f,%.3f) "
+          "eye=(%.2f,%.2f,%.2f)",
+          q[0], q[1], q[2], q[3], zx, zy, zz, eye[0], eye[1], eye[2]);
     }
   }
 

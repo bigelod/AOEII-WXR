@@ -55,15 +55,39 @@ void LogInit(HMODULE self) {
   char* slash = strrchr(g_dir, '\\');
   if (slash) *slash = '\0';
 
+  // Name the log after the executable's folder, and after the mode: a passive
+  // run is a diagnostic run and must never be mistaken for a modded one. Both
+  // are "the game" in every other respect, and mixing their logs has already
+  // cost time once.
+  char stem[64] = "aoe2wxr";
+  {
+    char lower[MAX_PATH];
+    strncpy_s(lower, sizeof(lower), g_dir, _TRUNCATE);
+    CharLowerA(lower);
+    if (strstr(lower, "age2_x1") != NULL) strcat_s(stem, "_x1");
+  }
+  {
+    char flag[MAX_PATH];
+    _snprintf_s(flag, sizeof(flag), _TRUNCATE, "%s\\aoe2wxr_passive.txt",
+                g_dir);
+    if (GetFileAttributesA(flag) != INVALID_FILE_ATTRIBUTES)
+      strcat_s(stem, "_passive");
+  }
+
+  char logName[96];
+  char prevName[96];
+  _snprintf_s(logName, sizeof(logName), _TRUNCATE, "%s.log", stem);
+  _snprintf_s(prevName, sizeof(prevName), _TRUNCATE, "%s.prev.log", stem);
+
   char path[MAX_PATH];
-  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr.log", g_dir);
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", g_dir, logName);
 
   // Rotate, do not just truncate. The run that crashed is the one worth
   // having, and it is destroyed by the relaunch the owner does before copying
   // the file off the device - which is the normal sequence. One rename keeps
   // "one log per run" while making the previous run recoverable.
   char prev[MAX_PATH];
-  _snprintf_s(prev, sizeof(prev), _TRUNCATE, "%s\\aoe2wxr.prev.log", g_dir);
+  _snprintf_s(prev, sizeof(prev), _TRUNCATE, "%s\\%s", g_dir, prevName);
   if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
     MoveFileExA(path, prev, MOVEFILE_REPLACE_EXISTING);
 

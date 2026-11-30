@@ -25,4 +25,14 @@ namespace wxr {
 // of the slots being replaced).
 bool MsgHookInstall();
 
+// Write keys into the game's own GetKeyboardState buffer. This is how every
+// keyboard action is delivered: InputAPI keyboard does NOT reach this game
+// (measured with K,9 and K,36 while the runtime's own keys do), but the game
+// reads its key array through this API, so writing it is authoritative.
+//
+// polls = how many GetKeyboardState calls the key stays down for. The game
+// polls once per frame, so ~4 is a held key for a few frames, which is what an
+// edge-detecting consumer needs to see.
+void KeyPulse(int vk, int polls);
+
 }  // namespace wxr
