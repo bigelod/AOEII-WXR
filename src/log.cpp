@@ -14,7 +14,7 @@ const char* kBuildStamp = "built " __DATE__ " " __TIME__;
 
 CRITICAL_SECTION g_lock;
 HANDLE g_file = INVALID_HANDLE_VALUE;
-bool g_ready = false;
+volatile bool g_ready = false;
 bool g_verbose = false;
 char g_dir[MAX_PATH] = {0};
 DWORD g_t0 = 0;
@@ -57,6 +57,16 @@ void LogInit(HMODULE self) {
 
   char path[MAX_PATH];
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr.log", g_dir);
+
+  // Rotate, do not just truncate. The run that crashed is the one worth
+  // having, and it is destroyed by the relaunch the owner does before copying
+  // the file off the device - which is the normal sequence. One rename keeps
+  // "one log per run" while making the previous run recoverable.
+  char prev[MAX_PATH];
+  _snprintf_s(prev, sizeof(prev), _TRUNCATE, "%s\\aoe2wxr.prev.log", g_dir);
+  if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES)
+    MoveFileExA(path, prev, MOVEFILE_REPLACE_EXISTING);
+
   g_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
@@ -77,14 +87,20 @@ void LogInit(HMODULE self) {
 void LogShutdown() {
   if (!g_ready) return;
   Log("shutdown");
+
+  // Close and disarm under the lock, then leave the lock in place. Do NOT
+  // DeleteCriticalSection: on device, DLL_PROCESS_DETACH is a courtesy
+  // (BUG_FIXES #19) and when it does run the game's own threads may still be
+  // alive - one of them reaching Log() would then use a deleted lock, and the
+  // crash would present as "the game crashes on quit sometimes" and be blamed
+  // on the game. One 40-byte object at process exit costs nothing.
   EnterCriticalSection(&g_lock);
+  g_ready = false;
   if (g_file != INVALID_HANDLE_VALUE) {
     CloseHandle(g_file);
     g_file = INVALID_HANDLE_VALUE;
   }
   LeaveCriticalSection(&g_lock);
-  g_ready = false;
-  DeleteCriticalSection(&g_lock);
 }
 
 void Log(const char* fmt, ...) {

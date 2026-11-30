@@ -9,9 +9,11 @@
 // internals, only on "the backbuffer contains the frame at Present", which is
 // true by construction.
 //
-// Stage 2 + Spike S3 scope only: load, log, prove we are inside the right
-// device, and put one coloured rectangle on screen. No camera, no tabletop,
-// no XrApi yet.
+// Stage 2 + Spike S3 scope: load, log, prove we are inside the right device,
+// and put one coloured rectangle on screen. No camera, no tabletop, no XrApi
+// yet. The five defensive fixes reviewed in
+// Docs/OpenCode/DeepSeek41Flash/CODE_REVIEW.md (O1-O5) are in here too; none of
+// them changes what appears on screen.
 
 #include <windows.h>
 #include <d3d9.h>
@@ -19,6 +21,12 @@
 #include <string.h>
 
 #include "log.h"
+#include "input/cursor_hook.h"
+#include "input/intro_skip.h"
+#include "input/msg_hook.h"
+#include "xr/client.h"
+#include "render/composite.h"
+#include "input/pointer.h"
 
 namespace {
 
@@ -66,6 +74,82 @@ bool PatchSlot(void* iface, int index, void* replacement, void** original) {
   return true;
 }
 
+// ---------------------------------------------------------------- backbuffer
+
+UINT g_bbW = 0;
+UINT g_bbH = 0;
+D3DFORMAT g_bbFmt = D3DFMT_UNKNOWN;
+
+const char* FormatName(D3DFORMAT f) {
+  switch (f) {
+    case D3DFMT_X8R8G8B8:    return "X8R8G8B8";
+    case D3DFMT_A8R8G8B8:    return "A8R8G8B8";
+    case D3DFMT_R5G6B5:      return "R5G6B5";
+    case D3DFMT_X1R5G5B5:    return "X1R5G5B5";
+    case D3DFMT_A2R10G10B10: return "A2R10G10B10";
+    default:                 return "other";
+  }
+}
+
+// CreateDevice arrives with 0x0 - cnc-ddraw passes 0 and lets D3D9 infer the
+// size from the window - so the present parameters cannot tell us how big the
+// surface we draw on actually is. The backbuffer can.
+//
+// Asked at the two moments it can change, never per frame: this is the number
+// the table's UV mapping needs at Stage 6 and the HUD slice rects need at
+// Stage 8, and it is also the measurement behind CORRECTIONS.md C5.
+void LogBackbuffer(IDirect3DDevice9* dev, const char* when) {
+  if (!dev) return;
+
+  IDirect3DSurface9* bb = NULL;
+  if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) {
+    wxr::Log("backbuffer: unavailable %s", when);
+    return;
+  }
+
+  D3DSURFACE_DESC d;
+  ZeroMemory(&d, sizeof(d));
+  const HRESULT hr = bb->GetDesc(&d);
+  bb->Release();
+
+  if (FAILED(hr)) {
+    wxr::Log("backbuffer: GetDesc failed hr=0x%08lx %s", (unsigned long)hr, when);
+    return;
+  }
+
+  if (d.Width != g_bbW || d.Height != g_bbH || d.Format != g_bbFmt) {
+    g_bbW = d.Width;
+    g_bbH = d.Height;
+    g_bbFmt = d.Format;
+    wxr::Log("backbuffer: %ux%u fmt=%d (%s) %s", d.Width, d.Height,
+             (int)d.Format, FormatName(d.Format), when);
+  } else {
+    wxr::LogV("backbuffer: %ux%u unchanged %s", d.Width, d.Height, when);
+  }
+}
+
+// ------------------------------------------------------- device-lost seam
+
+// Empty today, and deliberately present before it is needed: nothing we own
+// lives in D3DPOOL_DEFAULT yet, and a Clear of a sub-rect survives a reset by
+// definition. The first tabletop texture changes that.
+//
+// The device is reset routinely on device - 5 times in 49 seconds was measured,
+// including at startup - and a live default-pool resource makes the reset fail,
+// which fails the GAME's swapchain and presents as the game dying. Put the
+// release here and the rebuild in OnDeviceReset, rather than discovering the
+// list one resource at a time on a headset.
+void OnDeviceLost() {
+  // Every D3DPOOL_DEFAULT resource must go before Reset, or the reset fails and
+  // takes the game with it.
+  wxr::CompositeRelease();
+}
+
+void OnDeviceReset(IDirect3DDevice9* dev, const char* when) {
+  LogBackbuffer(dev, when);
+  wxr::CompositeCreate(dev);
+}
+
 // ---------------------------------------------------------------- hooks
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
@@ -81,14 +165,73 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
   if ((n % 600) == 0) wxr::Log("Present: %ld frames", n);
   else if ((n % 60) == 0) wxr::LogV("Present: %ld frames", n);
 
-  // Spike S3's whole deliverable: our pixels in the window. Clear of a
-  // sub-rectangle needs no shaders, no vertex buffer and no state juggling -
-  // and it is the same mechanism the sync pixel will use later, so proving it
-  // here proves that too.
-  if (g_probe && self) {
-    D3DRECT box = {16, 16, 16 + 96, 16 + 96};
-    self->Clear(1, &box, D3DCLEAR_TARGET,
-                D3DCOLOR_XRGB(255, 0, 255), 1.0f, 0);
+  // Which input modules the game actually brings in, over time. Stage A read
+  // the import table and concluded "no DirectInput"; the binary carries
+  // `DirectInputCreateEx` and `dinput.dll` next to each other, which is a
+  // DYNAMIC load and invisible to that method. So ask the process, repeatedly:
+  // the module can arrive whenever input initialises, which is after the
+  // startup movies, not before them.
+  static const DWORD kProbeAt[] = {5000, 10000, 20000, 40000};
+  static const int kProbeCount = (int)(sizeof(kProbeAt) / sizeof(kProbeAt[0]));
+  static int probeNext = 0;
+  static DWORD tFirst = 0;
+
+  if (n == 1) {
+    tFirst = GetTickCount();
+    wxr::CursorHookLogModules("first frame");
+  } else if (tFirst && probeNext < kProbeCount) {
+    if ((GetTickCount() - tFirst) >= kProbeAt[probeNext]) {
+      char tag[24];
+      _snprintf_s(tag, sizeof(tag), _TRUNCATE, "+%lus",
+                  (unsigned long)(kProbeAt[probeNext] / 1000));
+      wxr::CursorHookLogModules(tag);
+      ++probeNext;
+    }
+  }
+
+  // Skip the startup movies: one ESC, ~2 s after the first frame. Cheap, and
+  // it is a no-op once it has fired.
+  wxr::IntroSkipTick();
+
+  // Outbound every frame. 90 degrees is the projection this build draws; see
+  // CORRECTIONS.md C7 - send what you actually render with.
+  wxr::XrSendModes(90.0f, 90.0f);
+
+  // The ray, onto the table, to a pixel. Runs before the draw so the
+  // crosshair and the game cursor are one frame old at worst.
+  wxr::PointerUpdate();
+
+  // Stage 6a: the frame is taken into our own texture and drawn back by us.
+  // Identical image on purpose - this proves the machinery, not the tabletop.
+  wxr::CompositeDraw(self);
+
+  // ---------------------------------------------------------------- sync pixel
+  //
+  // Stage 5. RGB(HMD_SYNC, 0, 0), 10x10, top-left, LAST, no filtering or
+  // blending, echoed exactly as received (Docs/general_wxr/CLAUDE.md; the
+  // runtime calibrates its own mapping, so never rescale or gamma-correct).
+  //
+  // Clear with a sub-rect is exact by construction: it writes the colour
+  // straight into the backbuffer, which is why it was used for the probe. The
+  // runtime samples BGRA at (0,0) and only acts on a frame whose red changed,
+  // so the id must vary with the packet, not with our frame counter.
+  if (self) {
+    const wxr::XrState& st = wxr::XrGetState();
+    int sync = st.valid ? st.frameId : 0;
+    if (sync < 0) sync = 0;
+    if (sync > 255) sync = 255;
+
+    D3DRECT sq = {0, 0, 10, 10};
+    self->Clear(1, &sq, D3DCLEAR_TARGET, D3DCOLOR_XRGB(sync, 0, 0), 1.0f, 0);
+
+    // The old magenta probe would sit inside the corner the runtime samples if
+    // it ever moved; it has done its job (Spike S3), so it is gone. Its
+    // aoe2wxr_noprobe.txt flag now does nothing and should not be relied on.
+    static long lastLogged = -1;
+    if (sync != lastLogged) {
+      lastLogged = sync;
+      wxr::LogV("sync: id=%d (valid=%d)", sync, st.valid ? 1 : 0);
+    }
   }
 
   if (!g_realPresent) return D3DERR_INVALIDCALL;
@@ -103,7 +246,18 @@ HRESULT STDMETHODCALLTYPE Hooked_Reset(IDirect3DDevice9* self,
              (int)pp->BackBufferFormat, pp->Windowed ? 1 : 0);
   }
   if (!g_realReset) return D3DERR_INVALIDCALL;
-  return g_realReset(self, pp);
+
+  OnDeviceLost();
+  const HRESULT hr = g_realReset(self, pp);
+  if (FAILED(hr)) {
+    // A failed reset leaves the device lost; the game normally reacts by
+    // recreating it. Say so, because the next log line would otherwise be an
+    // unexplained silence.
+    wxr::Log("Reset FAILED hr=0x%08lx - device lost", (unsigned long)hr);
+    return hr;
+  }
+  OnDeviceReset(self, "after reset");
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
@@ -127,9 +281,15 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
     return hr;
   }
 
-  static bool patched = false;
-  if (!patched) {
-    patched = true;
+  // Guard on the SLOT, not on "have I ever patched anything". A D3D9 vtable is
+  // normally shared by every device of a type, so the second call is a no-op;
+  // but if a wrapper ever hands out per-instance vtables, this still hooks each
+  // device instead of silently missing the second one. Patching
+  // unconditionally would be worse than either: PatchSlot would record our own
+  // hook as the "original" and the first Present would recurse until the stack
+  // died.
+  void** vtbl = *(void***)*out;
+  if (vtbl[kIDirect3DDevice9_Present] != (void*)&Hooked_Present) {
     const bool p = PatchSlot(*out, kIDirect3DDevice9_Present,
                              (void*)&Hooked_Present, (void**)&g_realPresent);
     const bool r = PatchSlot(*out, kIDirect3DDevice9_Reset,
@@ -137,7 +297,18 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
     wxr::Log("device hooks: Present=%d Reset=%d  probe=%d",
              p ? 1 : 0, r ? 1 : 0, g_probe ? 1 : 0);
     if (!p) wxr::Log("FATAL: could not hook Present - nothing will be drawn");
+  } else {
+    wxr::LogV("device hooks: already installed on this vtable");
   }
+
+  wxr::CompositeCreate(*out);
+  LogBackbuffer(*out, "after CreateDevice");
+  // The spoof point is a client coordinate of the window the game renders
+  // into, so remember it. hDeviceWindow is normally set; fall back to the
+  // focus window if a title passes only that.
+  wxr::CursorHookSetGameWindow(pp ? (pp->hDeviceWindow ? pp->hDeviceWindow
+                                                      : focus)
+                                  : focus);
   return hr;
 }
 
@@ -290,6 +461,11 @@ void ReadFlags() {
 // ---------------------------------------------------------------- exports
 
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
+  // Stage 4: the XrApi client starts here, not in DllMain - this is the first
+  // moment we are called outside the loader lock, and it is early enough to
+  // catch every frame.
+  wxr::XrInit();
+
   static PFN_Direct3DCreate9 real = NULL;
   if (!real) real = (PFN_Direct3DCreate9)RealProc("Direct3DCreate9");
   if (!real) return NULL;
@@ -298,9 +474,10 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
   wxr::Log("Direct3DCreate9(sdk=%u) -> %p", sdk, (void*)d3d);
   if (!d3d) return NULL;
 
-  static bool patched = false;
-  if (!patched) {
-    patched = true;
+  // Same slot guard as on the device, and for the same reason: idempotent when
+  // the vtable is shared, correct if it is not, and never re-entrant.
+  void** vtbl = *(void***)d3d;
+  if (vtbl[kIDirect3D9_CreateDevice] != (void*)&Hooked_CreateDevice) {
     const bool ok = PatchSlot(d3d, kIDirect3D9_CreateDevice,
                               (void*)&Hooked_CreateDevice,
                               (void**)&g_realCreateDevice);
@@ -308,6 +485,8 @@ extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
     if (!ok)
       wxr::Log("FATAL: could not hook CreateDevice - we will never see the "
                "device");
+  } else {
+    wxr::LogV("IDirect3D9::CreateDevice already hooked");
   }
   return d3d;
 }
@@ -379,12 +558,22 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
       wxr::LogInit(self);
       ReadFlags();
       ReportWrapper();
+      // Spike S1. Safe from DllMain by construction: it reads the real
+      // function out of the slot it replaces, so it needs no loader calls.
+      // Installed unconditionally and passing through unless the spoof flag
+      // file exists, so the shipped default behaviour is unchanged - and the
+      // call count still answers "does the game read the cursor this way?"
+      // without anyone creating a file.
+      wxr::CursorHookInstall();
+      wxr::IntroSkipInit();
+      wxr::MsgHookInstall();
       wxr::Log("waiting for Direct3DCreate9");
       break;
     case DLL_PROCESS_DETACH:
       // Not guaranteed to run. Observed absent on Quest 3, where the
       // container appears to be killed outright. Never defer anything that
       // matters to here - treat it as a courtesy, not a shutdown path.
+      wxr::IntroSkipShutdown();
       wxr::Log("Present frames total: %ld", g_presents);
       wxr::LogShutdown();
       break;
