@@ -198,6 +198,42 @@ headset only the human can capture it.
 
 ---
 
+### The owner may be testing through a virtual display - protect their desktop
+
+Common setup: the owner wears the headset as a **second monitor** (Virtual
+Desktop, Immersive, similar) while talking to you from a normal desktop window.
+The port takes that desktop away in three different ways, and each is cheap to
+prevent once you know.
+
+- **Do not trust "primary".** A virtual display can become primary at any time,
+  and then `GetSystemMetrics(SM_CXSCREEN)` and window position `(0,0)` both
+  describe the headset, not the monitor the owner is looking at. Enumerate
+  monitors and choose by something stable - a resolution the owner names (e.g.
+  `1920x1080`), or an explicit index - and **log which monitor you chose**.
+- **The game changing the display mode reflows every other monitor.** On a
+  two-monitor desktop the second display moves, windows re-flow, and the owner's
+  editor loses its place even though nothing "crashed".
+- **Killing the game leaves the desktop in the game's mode.** A harness that
+  starts and stops titles *must* capture the display mode before the run and
+  restore it afterwards; otherwise every test costs the owner their workspace.
+  Verified the hard way: restoring once after the run is enough, fighting it
+  during the run is not - the game keeps re-asserting its mode.
+- **The mode change may not be the game's own call.** If the title renders
+  through a wrapper (cnc-ddraw, Dd7to9, …), the `ChangeDisplaySettings` call can
+  come from *that* module's import table. Patching the game EXE's IAT will not
+  see it; only restore-after-run is reliable.
+
+Keeping focus is separate and usually worth a marker file: if the mod posts its
+input and warps the pointer, the game does **not** need the foreground to be
+driven, so a `nofocus` flag lets a test run leave the owner's window focused.
+Manual play is the opposite - say which is active in the log.
+
+One caveat before investing: none of this exists on a headset, which has one
+display. Do the minimum that stops the desktop being taken away, and spend the
+rest of the effort on the device.
+
+---
+
 ## Part 3: VR-specific correctness
 
 ### The sync pixel is not optional, and it is not a detail

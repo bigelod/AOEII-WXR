@@ -11,6 +11,7 @@
 
 // Defined in d3d9_proxy.cpp: tells the StretchRect hook to ignore our own copy.
 extern "C" void AeSetOurStretch(int on);
+extern "C" int AeInGame();  // 1 = a match is running, 0 = menu
 
 namespace wxr {
 namespace {
@@ -56,6 +57,21 @@ const DWORD kFvfC = D3DFVF_XYZ | D3DFVF_DIFFUSE;
 
 // The room lives in table.h/table.cpp: metres, loaded from aoe2wxr_table.txt.
 
+// Rotate a vector by a quaternion (x,y,z,w). File scope so the flat path can
+// use it without the table branch's lambda.
+void QuatRotate(const float q[4], float x, float y, float z, float out[3]) {
+  const float ux = q[0], uy = q[1], uz = q[2], w = q[3];
+  const float cx = uy * z - uz * y;
+  const float cy = uz * x - ux * z;
+  const float cz = ux * y - uy * x;
+  const float ccx = uy * cz - uz * cy;
+  const float ccy = uz * cx - ux * cz;
+  const float ccz = ux * cy - uy * cx;
+  out[0] = x + 2.0f * (w * cx + ccx);
+  out[1] = y + 2.0f * (w * cy + ccy);
+  out[2] = z + 2.0f * (w * cz + ccz);
+}
+
 void ReleaseTex() {
   if (g_texSurf) {
     g_texSurf->Release();
@@ -69,6 +85,32 @@ void ReleaseTex() {
 }
 
 }  // namespace
+
+// See d3d9_proxy.cpp: restore the game frame over the backbuffer after present.
+bool CompositeRestoreFrame(IDirect3DDevice9* dev) {
+  if (!dev || !g_texSurf || !g_bbW) return false;
+  IDirect3DSurface9* bb = NULL;
+  if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
+    return false;
+  RECT dst = {0, 0, (LONG)g_w, (LONG)g_h};
+  AeSetOurStretch(1);
+  const HRESULT hr =
+      dev->StretchRect(g_texSurf, NULL, bb, &dst, D3DTEXF_NONE);
+  AeSetOurStretch(0);
+  bb->Release();
+  static bool told = false;
+  if (FAILED(hr) && !told) {
+    told = true;
+    Log("composite: restore-after-present failed hr=0x%08lx - a partial game "
+        "redraw can put our table in the next capture",
+        (unsigned long)hr);
+  }
+  return SUCCEEDED(hr);
+}
+
+extern "C" bool g_texSurfRestore(IDirect3DDevice9* dev) {
+  return CompositeRestoreFrame(dev);
+}
 
 void CompositeRelease() { ReleaseTex(); }
 
@@ -181,8 +223,28 @@ bool CompositeCapture(IDirect3DDevice9* dev) {
   // at the top-left; capture the rect that matches what we observed.
   RECT src = {0, 0, (LONG)g_w, (LONG)g_h};
   const RECT* srcp = (g_wrapperScales == 1 && g_srcW) ? NULL : &src;
+  // Capture the game''s frame EXCEPT a small corner.
+  //
+  // The sync pixel we draw last sits at (0,0) of the backbuffer. The game does
+  // not always repaint that corner before its next present, so a plain copy
+  // pulled the red pixel into the frame texture - and then the table showed a
+  // red dot in its top-left as well as the one on the canvas. Two 1:1 copies
+  // skip the corner; the skipped 16x16 keeps last frame''s content, which is
+  // invisible.
+  HRESULT cp;
   AeSetOurStretch(1);
-  const HRESULT cp = dev->StretchRect(bb, srcp, g_texSurf, NULL, D3DTEXF_NONE);
+  if (srcp == NULL) {
+    cp = dev->StretchRect(bb, NULL, g_texSurf, NULL, D3DTEXF_NONE);
+  } else {
+    const LONG cx = (g_w > 16) ? 16 : (LONG)g_w;
+    const LONG cy = (g_h > 16) ? 16 : (LONG)g_h;
+    RECT right = {cx, 0, (LONG)g_w, (LONG)g_h};
+    cp = dev->StretchRect(bb, &right, g_texSurf, &right, D3DTEXF_NONE);
+    if (SUCCEEDED(cp) && cx > 0 && cy > 0) {
+      RECT left = {0, cy, cx, (LONG)g_h};
+      cp = dev->StretchRect(bb, &left, g_texSurf, &left, D3DTEXF_NONE);
+    }
+  }
   AeSetOurStretch(0);
   bb->Release();
   if (FAILED(cp)) {
@@ -195,6 +257,56 @@ bool CompositeCapture(IDirect3DDevice9* dev) {
     return false;
   }
   return true;
+}
+
+// The camera heartbeat, for BOTH presentations. It used to live inside the 3D
+// table branch, which meant a FLAT run logged no camera data at all - and the
+// harness rightly failed it for "no camera lines". The heartbeat is a
+// diagnostic about the POSE, not about the presentation.
+void CameraHeartbeat(const XrState& st) {
+  static DWORD last = 0;
+  static int calls = 0;
+  if (++calls <= 3) LogV("heartbeat: call %d valid=%d", calls, st.valid ? 1 : 0);
+  if (!st.valid) return;
+  const DWORD now = GetTickCount();
+  const DWORD every = Verbose() ? 1000 : 5000;
+  if (last && (now - last) < every) return;
+  last = now;
+
+  const float* q = st.hmd.q;
+  float fwd[3];
+  QuatRotate(q, 0, 0, -1, fwd);
+  float upH[3];
+  QuatRotate(q, 0, 1, 0, upH);
+
+  float u0[3] = {0.0f, 1.0f, 0.0f};
+  const float d0 = u0[0] * fwd[0] + u0[1] * fwd[1] + u0[2] * fwd[2];
+  u0[0] -= fwd[0] * d0;
+  u0[1] -= fwd[1] * d0;
+  u0[2] -= fwd[2] * d0;
+
+  float rollDeg = 0.0f;
+  const float n0 = sqrtf(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+  const float n1 = sqrtf(upH[0] * upH[0] + upH[1] * upH[1] + upH[2] * upH[2]);
+  if (n0 > 1e-4f && n1 > 1e-4f) {
+    u0[0] /= n0; u0[1] /= n0; u0[2] /= n0;
+    upH[0] /= n1; upH[1] /= n1; upH[2] /= n1;
+    const float rux = upH[1] * fwd[2] - upH[2] * fwd[1];
+    const float ruy = upH[2] * fwd[0] - upH[0] * fwd[2];
+    const float ruz = upH[0] * fwd[1] - upH[1] * fwd[0];
+    const float r0x = u0[1] * fwd[2] - u0[2] * fwd[1];
+    const float r0y = u0[2] * fwd[0] - u0[0] * fwd[2];
+    const float r0z = u0[0] * fwd[1] - u0[1] * fwd[0];
+    const float y = rux * u0[0] + ruy * u0[1] + ruz * u0[2];
+    const float x = rux * r0x + ruy * r0y + ruz * r0z;
+    rollDeg = atan2f(y, x) * 57.29578f;
+  }
+
+  const float* p = st.hmd.p;
+  Log("camera: q=(%.3f,%.3f,%.3f,%.3f) fwd=(%.3f,%.3f,%.3f) "
+      "eye=(%.2f,%.2f,%.2f) roll=%+.1f deg",
+      q[0], q[1], q[2], q[3], fwd[0], fwd[1], fwd[2], p[0],
+      p[1] + Table().eyeHeight, -p[2], rollDeg);
 }
 
 bool CompositeDraw(IDirect3DDevice9* dev) {
@@ -305,24 +417,109 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
   const bool forceFullscreen =
       GetFileAttributesA("aoe2wxr_fullscreen.txt") != INVALID_FILE_ATTRIBUTES;
 
-  if (!st.valid || forceFullscreen) {
-    // Fill the CANVAS (the backbuffer), not the texture: with a canvas override
-    // the game's frame is smaller than the surface we present.
-    const float w = (float)(g_bbW ? g_bbW : g_w);
-    const float h = (float)(g_bbH ? g_bbH : g_h);
-    const Vtx v[4] = {
-        {-0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f},
-        {w - 0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 0.0f},
-        {-0.5f, h - 0.5f, 0.0f, 1.0f, 0.0f, 1.0f},
-        {w - 0.5f, h - 0.5f, 0.0f, 1.0f, 1.0f, 1.0f},
-    };
+  // ---------------------------------------------------------------- FLAT mode
+  //
+  // Owner's finding, 2026-11-30: WinlatorXR's MODE_VR treats the captured
+  // frame as a 2D quad and applies its own transform to it, so a 3D projection
+  // baked into the frame comes out SKEWED when the head rotates - two transforms
+  // on one image. The Halo/XOPS ports avoid that entirely: present the game as a
+  // flat sprite and apply only a roll.
+  //
+  // THE TABLE IS THE DEFAULT. The 3D (6DOF monocular) view stays - that is
+  // the product. The roll is only a counter-rotation of the finished image, so
+  // that the HMD's own transform cannot shear it (XOPS: SpriteRoll).
+  //
+  // aoe2wxr_flat.txt selects a flat 2D presentation instead: useful only as a
+  // control, to prove how much of a skew comes from the runtime's transform
+  // rather than from us.
+  // Menus are presented FLAT whatever the marker says: the runtime shows them
+  // non-VR, and the game does not present at a menu, so without our flat draw
+  // the window stays on the last movie frame (black).
+  const bool menu = (AeInGame() == 0);
+  static int flatMode = -1;
+  if (flatMode < 0) {
+    char fp[MAX_PATH];
+    _snprintf_s(fp, sizeof(fp), _TRUNCATE, "%s\\aoe2wxr_flat.txt",
+                wxr::ModuleDir());
+    flatMode = GetFileAttributesA(fp) != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+    Log("composite: presentation %s (%s)", flatMode ? "FLAT (2D control)"
+                                                    : "TABLE (6DOF 3D)",
+        flatMode ? "aoe2wxr_flat.txt" : "default");
+  }
+
+  if (flatMode || menu || forceFullscreen) {
+    const float cw = (float)(g_bbW ? g_bbW : g_w);
+    const float chh = (float)(g_bbH ? g_bbH : g_h);
+
+    // The sprite is the game's frame, fitted (no crop) inside the canvas and
+    // rolled by -rollSign * head roll, the XOPS formula. In flat mode the
+    // runtime's own quad must not be doubly transformed, so there is no
+    // projection here at all.
+    const float tw = (float)(g_w ? g_w : 1);
+    const float th = (float)(g_h ? g_h : 1);
+    float sc = cw / tw;
+    if (th * sc > chh) sc = chh / th;
+    const float dw = tw * sc;
+    const float dh = th * sc;
+    const float cx = cw * 0.5f;
+    const float cy = chh * 0.5f;
+
+    float ra = 0.0f;
+    if (flatMode && !menu && st.valid) {
+      const float* q = st.hmd.q;
+      // Head roll, the same measure the camera heartbeat logs.
+      float upH[3];
+      QuatRotate(q, 0, 1, 0, upH);
+      float fwd[3];
+      QuatRotate(q, 0, 0, -1, fwd);
+      float u0[3] = {0.0f, 1.0f, 0.0f};
+      const float d0 = u0[0] * fwd[0] + u0[1] * fwd[1] + u0[2] * fwd[2];
+      u0[0] -= fwd[0] * d0;
+      u0[1] -= fwd[1] * d0;
+      u0[2] -= fwd[2] * d0;
+      const float l0 = sqrtf(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+      if (l0 > 1e-6f) {
+        u0[0] /= l0; u0[1] /= l0; u0[2] /= l0;
+        const float rux = upH[1] * fwd[2] - upH[2] * fwd[1];
+        const float ruy = upH[2] * fwd[0] - upH[0] * fwd[2];
+        const float ruz = upH[0] * fwd[1] - upH[1] * fwd[0];
+        const float r0x = u0[1] * fwd[2] - u0[2] * fwd[1];
+        const float r0y = u0[2] * fwd[0] - u0[0] * fwd[2];
+        const float r0z = u0[0] * fwd[1] - u0[1] * fwd[0];
+        const float y = rux * u0[0] + ruy * u0[1] + ruz * u0[2];
+        const float x = rux * r0x + ruy * r0y + ruz * r0z;
+        ra = -atan2f(y, x);  // XOPS: SpriteRoll = -rollSign * HeadRoll
+      }
+    }
+    const float c = cosf(ra);
+    const float s = sinf(ra);
+    const float hw = dw * 0.5f;
+    const float hh2 = dh * 0.5f;
+    // Corners rotated about the canvas centre; UVs unchanged.
+    const float ux[4] = {-1.0f, 1.0f, -1.0f, 1.0f};
+    const float uy[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+    const float uu[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    const float vv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    Vtx v[4];
+    for (int i = 0; i < 4; ++i) {
+      const float px = ux[i] * hw;
+      const float py = uy[i] * hh2;
+      v[i].x = cx + px * c - py * s - 0.5f;
+      v[i].y = cy + px * s + py * c - 0.5f;
+      v[i].z = 0.0f;
+      v[i].rhw = 1.0f;
+      v[i].u = uu[i];
+      v[i].v = vv[i];
+    }
     dev->SetFVF(kFvf);
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vtx));
 
     static bool loggedFull = false;
     if (!loggedFull) {
       loggedFull = true;
-      Log("composite: fullscreen up - no head pose (or forced), frame shown flat");
+      Log("composite: %s up - frame %.0fx%.0f in a %.0fx%.0f canvas, roll "
+          "compensated",
+          flatMode ? "FLAT" : "fullscreen", dw, dh, cw, chh);
     }
   } else {
     // ------------------------------------------------------------- the table
@@ -375,7 +572,10 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     // from the world-up plane (u0, fwd), so negating it is the reflection of
     // `up` across that plane. `right` is derived from `up x fwd` below, so only
     // `up` needs touching.
-    static int rollSign = 1;
+    // DEFAULT -1: the XOPS and Interstellar Marines value, verified on
+    // hardware by the owner. MODE_VR displays the frame verbatim, so the image
+    // has to carry the counter-roll itself. aoe2wxr_roll.txt with "1" reverts.
+    static int rollSign = -1;
     static bool rollSignRead = false;
     if (!rollSignRead) {
       rollSignRead = true;
@@ -391,8 +591,8 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
         CloseHandle(h);
         rollSign = (b[0] == '-') ? -1 : 1;
       }
-      Log("camera: roll sign %+d (aoe2wxr_roll.txt %s)", rollSign,
-          rollSign < 0 ? "present" : "absent");
+      Log("camera: roll sign %+d (aoe2wxr_roll.txt %s; default -1 = XOPS)",
+          rollSign, rollSign < 0 ? "present" : "absent");
     }
     if (rollSign < 0) {
       float u0[3] = {0.0f, 1.0f, 0.0f};  // world up, minus its fwd component
@@ -562,53 +762,9 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
           t.fovY);
     }
 
-    // Camera heartbeat. "The table does not follow my head" is a question this
-    // answers directly: if q changes and fwd does not, the maths is wrong; if q
-    // does not change, the pose is not arriving. Once a second, verbose only.
-    static DWORD lastCam = 0;
-    const DWORD nowMs = GetTickCount();
-    // 1 s at verbose, 5 s otherwise: the device run needs the roll number
-    // without anyone remembering to create the verbose marker first.
-    const DWORD camEvery = Verbose() ? 1000 : 5000;
-    if ((nowMs - lastCam) > camEvery) {
-      lastCam = nowMs;
-
-      // Head roll, measured the way the Halo/XOPS ports do it: the angle
-      // between the head's up vector and world up, projected perpendicular to
-      // the forward axis. This is the number that has to reach the presented
-      // image, because the runtime does not roll it (XOPS applies
-      // -rollSign * HeadRoll as a 2D rotation of the game's render target).
-      // Logged in degrees with its sign so one device run settles both.
-      const float fw[3] = {zx, zy, zz};
-      float upH[3];
-      rot(0, 1, 0, upH);
-      float u0[3];
-      const float d = fw[1];  // dot(forward, world up)
-      u0[0] = -fw[0] * d;
-      u0[1] = 1.0f - fw[1] * d;
-      u0[2] = -fw[2] * d;
-      float rollDeg = 0.0f;
-      float n0 = sqrtf(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
-      float n1 = sqrtf(upH[0] * upH[0] + upH[1] * upH[1] + upH[2] * upH[2]);
-      if (n0 > 0.001f && n1 > 0.001f) {
-        u0[0] /= n0; u0[1] /= n0; u0[2] /= n0;
-        upH[0] /= n1; upH[1] /= n1; upH[2] /= n1;
-        const float rux = upH[1] * fw[2] - upH[2] * fw[1];
-        const float ruy = upH[2] * fw[0] - upH[0] * fw[2];
-        const float ruz = upH[0] * fw[1] - upH[1] * fw[0];
-        const float r0x = u0[1] * fw[2] - u0[2] * fw[1];
-        const float r0y = u0[2] * fw[0] - u0[0] * fw[2];
-        const float r0z = u0[0] * fw[1] - u0[1] * fw[0];
-        const float y = rux * u0[0] + ruy * u0[1] + ruz * u0[2];
-        const float x = rux * r0x + ruy * r0y + ruz * r0z;
-        rollDeg = atan2f(y, x) * 57.29578f;
-      }
-
-      Log("camera: q=(%.3f,%.3f,%.3f,%.3f) fwd=(%.3f,%.3f,%.3f) "
-          "eye=(%.2f,%.2f,%.2f) roll=%+.1f deg",
-          q[0], q[1], q[2], q[3], zx, zy, zz, eye[0], eye[1], eye[2], rollDeg);
-    }
   }
+
+  CameraHeartbeat(st);  // both presentations report the pose
 
   dev->SetTexture(0, NULL);
   dev->SetRenderState(D3DRS_SCISSORTESTENABLE, savedScissor);

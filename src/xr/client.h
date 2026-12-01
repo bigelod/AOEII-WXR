@@ -50,7 +50,9 @@ const XrState& XrGetState();
 // Send the outbound mode/FOV packet. Called once per Present. Open, sendto,
 // close - XRAPI_V0_4_DESC.md section 4 says not to hold a send socket open
 // without a measured reason.
-void XrSendModes(float fovXDeg, float fovYDeg);
+// vr = false sends MODE_VR = 0, which the runtime documents as "sends no data,
+// good for menus": the window is shown flat and its own mouse works there.
+void XrSendModes(float fovXDeg, float fovYDeg, bool vr);
 
 // The handshake directory in use (also where `system` is read from).
 const char* XrHandshakeDir();

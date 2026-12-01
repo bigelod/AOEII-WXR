@@ -269,7 +269,7 @@ bool XrInit() {
   return true;
 }
 
-void XrSendModes(float fovXDeg, float fovYDeg) {
+void XrSendModes(float fovXDeg, float fovYDeg, bool vr) {
   if (g_recv == INVALID_SOCKET) return;
 
   static SOCKET out = INVALID_SOCKET;
@@ -281,9 +281,11 @@ void XrSendModes(float fovXDeg, float fovYDeg) {
   // MODE_VR=1 (VR), MODE_3D=0 (mono) - the project's settled mode. FOV in
   // DEGREES and applied only above 1; a pair of tangents would be silently
   // ignored by the runtime.
+  // <Lhap> <Rhap> <MODE_VR> <MODE_3D> <FOVx> <FOVy>. MODE_VR 1 = VR, 0 = off
+  // (menus: flat, runtime sends no pose data, its own mouse works).
   char msg[96];
-  _snprintf_s(msg, sizeof(msg), _TRUNCATE, "0 0 1 0 %.2f %.2f", fovXDeg,
-              fovYDeg);
+  _snprintf_s(msg, sizeof(msg), _TRUNCATE, "0 0 %d 0 %.2f %.2f", vr ? 1 : 0,
+              fovXDeg, fovYDeg);
 
   sockaddr_in to;
   ZeroMemory(&to, sizeof(to));

@@ -26,6 +26,7 @@
 #include "input/intro_skip.h"
 #include "input/msg_hook.h"
 #include "probe_window.h"
+#include "click_script.h"
 #include "xr/client.h"
 #include "render/composite.h"
 #include "input/pointer.h"
@@ -436,6 +437,109 @@ void KeepWindowAtCanvasSize() {
   ResizeGameWindow(w);
 }
 
+extern "C" bool g_texSurfRestore(IDirect3DDevice9* dev);  // composite.cpp
+
+// ------------------------------------------------------- menu / gameplay
+//
+// Menus and every modal are presented FLAT (MODE_VR = 0); a live match is the
+// 3D table (MODE_VR = 1).
+//
+// Two facts, both measured (owner, 2026-12-01), decide the state:
+//
+//   1. RESOLUTION. Title menu 800x600, startup movie 640x480, a match
+//      1920x1080. A loading screen keeps the MATCH resolution.
+//   2. WHETHER THE GAME IS PRESENTING. Menus, F10's main menu, Alt+D
+//      diplomacy, the F3 pause screen and loading all stop the game's flip
+//      loop entirely - "modals stop presenting", confirmed on hardware and PC.
+//
+// So: large resolution AND currently presenting means the world is on the
+// table. Anything else is flat. Idleness is the modal test - it needs no key
+// tracking, and it catches F10, Alt+D and pause with one rule.
+//
+// Hysteresis, because a single missed present must not flash the view: entering
+// needs 500 ms of continuous presenting, leaving needs 400 ms of quiet. The
+// idle pump presents while the game is quiet but deliberately does not count as
+// a game present, so quiet can be measured at all.
+bool g_inGame = false;
+long g_fpsSamplePresents = 0;
+DWORD g_fpsSampleAt = 0;
+float g_fps = 0.0f;
+DWORD g_enterArmedAt = 0;
+DWORD g_leaveArmedAt = 0;
+
+void UpdatePresentationState() {
+  const DWORD now = GetTickCount();
+  if (!g_fpsSampleAt) {
+    g_fpsSampleAt = now;
+    g_fpsSamplePresents = g_presents;
+    return;
+  }
+  const DWORD dt = now - g_fpsSampleAt;
+  if (dt < 500) return;
+  const long frames = g_presents - g_fpsSamplePresents;
+  g_fps = (float)frames * 1000.0f / (float)dt;
+  g_fpsSampleAt = now;
+  g_fpsSamplePresents = g_presents;
+
+  // Sniffing line, 1 Hz at verbose: this is the timeline the owner's
+  // "I am in a menu now / I am in game now" announcements are matched against.
+  if (wxr::Verbose()) {
+    static DWORD lastState = 0;
+    if (now - lastState > 1000) {
+      lastState = now;
+      wxr::Log("state: fps=%0.0f src=%dx%d inGame=%d presents=%ld idleMs=%lu",
+               g_fps, g_srcW, g_srcH, g_inGame ? 1 : 0, g_presents,
+               g_lastGamePresentMs ? (unsigned long)(now - g_lastGamePresentMs)
+                                   : 0ul);
+    }
+  }
+
+  // RESOLUTION is the sturdier key, not the frame rate. Measured on the PC:
+  // title menu 800x600, title movie 640x480, in-match 1920x1080 - and a
+  // LOADING screen stays at the match resolution with 0 fps, which a
+  // frame-rate rule reads as "menu" and drops to flat for several seconds.
+  const bool menuMode = (g_srcW > 0 && g_srcW <= 800);  // 640x480 movie, 800x600 menu
+
+  // Presents, not frame rate: "is the game drawing right now" is the modal
+  // test. 400 ms is longer than a match's own hiccup and far shorter than it
+  // takes a player to notice a frozen diplomacy screen.
+  const unsigned long quietMs =
+      g_lastGamePresentMs ? (unsigned long)(now - g_lastGamePresentMs) : 999999ul;
+  const bool presenting = quietMs < 400;
+
+  if (!g_inGame) {
+    if (!menuMode && presenting) {
+      if (!g_enterArmedAt) g_enterArmedAt = now;
+      if (now - g_enterArmedAt > 500) {
+        g_inGame = true;
+        g_leaveArmedAt = 0;
+        wxr::Log("mode: TABLE (%dx%d, %0.0f fps) - MODE_VR=1", g_srcW, g_srcH,
+                 g_fps);
+      }
+    } else {
+      g_enterArmedAt = 0;
+    }
+  } else {
+    if (menuMode || !presenting) {
+      if (!g_leaveArmedAt) g_leaveArmedAt = now;
+      if (now - g_leaveArmedAt > 400) {
+        g_inGame = false;
+        g_enterArmedAt = 0;
+        if (menuMode)
+          wxr::Log("mode: FLAT (%dx%d menu) - MODE_VR=0", g_srcW, g_srcH);
+        else
+          wxr::Log("mode: FLAT (%dx%d, no presents for %lu ms - modal/pause) "
+                   "- MODE_VR=0",
+                   g_srcW, g_srcH, quietMs);
+      }
+    } else {
+      g_leaveArmedAt = 0;
+    }
+  }
+}
+
+extern "C" int AeInGame() { return g_inGame ? 1 : 0; }
+
 HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
                      HWND wnd, const RGNDATA* dirty, bool fromGame) {
   if (!self) return D3DERR_INVALIDCALL;
@@ -463,7 +567,9 @@ HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
 
   // Outbound every frame. 90 degrees is the projection this build draws; see
   // CORRECTIONS.md C7 - send what you actually render with.
-  wxr::XrSendModes(90.0f, 90.0f);
+  // Menus are flat (MODE_VR 0), a match is the table (MODE_VR 1).
+  UpdatePresentationState();
+  wxr::XrSendModes(90.0f, 90.0f, g_inGame);
 
   // The ray, onto the table, to a pixel. Runs before the draw so the crosshair
   // and the game cursor are one frame old at worst.
@@ -583,6 +689,20 @@ HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
   }
   const HRESULT presentHr = g_realPresent(self, psrc, pdst, wnd, dirty);
   KeepWindowAtCanvasSize();
+
+  // ------------------------------------------------- restore the backbuffer
+  //
+  // The game is a 1999 DirectDraw title: at a menu it repaints only what CHANGED
+  // (a hover highlight, the cursor). Everything it did not touch still holds
+  // OUR previous composite, so the next capture copies the table into the frame
+  // texture - and the table then shows a picture of itself, drifting oddly as
+  // the camera moves. That is the "pointing at the table rotates it" report.
+  //
+  // So after presenting, put the GAME's frame back into the backbuffer. The
+  // presented frame is already on screen; this only prepares a clean source for
+  // the next capture. Partial redraws then overwrite a clean game frame instead
+  // of our table.
+  if (!g_passive && !g_nodraw) g_texSurfRestore(self);
   return presentHr;
 }
 
@@ -1117,6 +1237,8 @@ extern "C" void AeSetOurStretch(int on) { g_inOurStretch = (on != 0); }
 // Menus stop presenting; a match presents continuously. The pointer uses this
 // to choose between a posted message (menus answer those) and InputAPI (proven
 // in a match).
+
+
 extern "C" int AeGameIdle() {
   if (!g_lastGamePresentMs) return 1;
   return (GetTickCount() - g_lastGamePresentMs) > 250;
@@ -1295,6 +1417,17 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
         if (GetFileAttributesA(pb) != INVALID_FILE_ATTRIBUTES) {
           wxr::Log("probe: aoe2wxr_probe.txt found - creating our own window");
           wxr::ProbeWindowStart();
+        }
+      }
+
+      // Click script: menu navigation from a coordinate list (desktop only).
+      {
+        char cs[MAX_PATH];
+        _snprintf_s(cs, sizeof(cs), _TRUNCATE, "%s\\aoe2wxr_clicks.txt",
+                    wxr::ModuleDir());
+        if (GetFileAttributesA(cs) != INVALID_FILE_ATTRIBUTES) {
+          wxr::Log("clicks: aoe2wxr_clicks.txt found - replaying after start-up");
+          wxr::ClickScriptStart();
         }
       }
 

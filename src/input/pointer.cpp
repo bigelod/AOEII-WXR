@@ -315,6 +315,17 @@ void PointerUpdate() {
     if (g_hit.py >= (int)g_h) g_hit.py = (int)g_h - 1;
     g_lastPx = g_hit.px;  // remembered for clicks fired when the ray misses
     g_lastPy = g_hit.py;
+    // Rate-limited at verbose: a sweep of the controller should trace a path
+    // across the table, and one-shot logging cannot show a path.
+    if (Verbose()) {
+      static DWORD lastHitLog = 0;
+      const DWORD nowHit = GetTickCount();
+      if (nowHit - lastHitLog > 250) {
+        lastHitLog = nowHit;
+        Log("pointer: hit hand=%d pixel=(%d,%d) world=(%.2f,%.2f,%.2f)", active,
+            g_hit.px, g_hit.py, g_hit.world[0], g_hit.world[1], g_hit.world[2]);
+      }
+    }
     DriveGameCursor(g_hit.px, g_hit.py);
   }
 }

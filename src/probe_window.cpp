@@ -29,6 +29,7 @@
 #include <windows.h>
 
 #include "log.h"
+#include "monitor.h"
 
 namespace wxr {
 namespace {
@@ -51,6 +52,10 @@ LRESULT CALLBACK ProbeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
       return 1;
     case WM_TIMER:
+      // Re-raise: the game re-asserts its own window on mode changes, which
+      // puts it back on top of us. Four times a second keeps us last.
+      SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
       InvalidateRect(h, NULL, FALSE);  // keep it painted as modes change
       return 0;
     default:
@@ -59,6 +64,12 @@ LRESULT CALLBACK ProbeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 DWORD WINAPI ProbeThread(LPVOID) {
+  // Created AFTER the game's window, not before it. WinlatorXR's renderer takes
+  // the LAST window it collects, and a window created first is always behind a
+  // window created later - which is exactly "the magenta window lost priority
+  // to AoE2 itself".
+  Sleep(2500);
+
   WNDCLASSA wc;
   ZeroMemory(&wc, sizeof(wc));
   wc.lpfnWndProc = ProbeProc;
@@ -70,25 +81,29 @@ DWORD WINAPI ProbeThread(LPVOID) {
     return 0;
   }
 
-  const int w = GetSystemMetrics(SM_CXSCREEN);
-  const int h = GetSystemMetrics(SM_CYSCREEN);
+  // The REAL monitor, not whatever is primary right now. (0,0) is the wrong
+  // answer once Virtual Desktop makes the headset display primary.
+  const MonitorPick m = PickMonitor();
+  const int w = m.w;
+  const int h = m.h;
 
   // WS_POPUP, no caption, no activation: it must not take focus from the game,
   // which needs it for its own input.
   g_probe = CreateWindowExA(WS_EX_TOPMOST | WS_EX_NOACTIVATE, "AOE2WXRPROBE",
-                            "AOEII-WXR canvas probe", WS_POPUP | WS_VISIBLE, 0, 0,
-                            w, h, NULL, NULL, GetModuleHandleA(NULL), NULL);
+                            "AOEII-WXR canvas probe", WS_POPUP | WS_VISIBLE, m.x,
+                            m.y, w, h, NULL, NULL, GetModuleHandleA(NULL), NULL);
   if (!g_probe) {
     Log("probe: CreateWindow failed err=%lu", GetLastError());
     return 0;
   }
-  SetWindowPos(g_probe, HWND_TOPMOST, 0, 0, w, h,
+  SetWindowPos(g_probe, HWND_TOPMOST, m.x, m.y, w, h,
                SWP_SHOWWINDOW | SWP_NOACTIVATE);
-  SetTimer(g_probe, 1, 250, NULL);
+  SetTimer(g_probe, 1, 250, NULL);  // re-raise + repaint
   UpdateWindow(g_probe);
-  Log("probe: window %dx%d created (%p) - if the headset shows MAGENTA, the "
-      "renderer takes OUR window and a bigger canvas is possible",
-      w, h, (void*)g_probe);
+  Log("probe: window %dx%d at (%d,%d) on %s created (%p) - if the headset "
+      "shows MAGENTA, the renderer takes OUR window and a bigger canvas is "
+      "possible",
+      w, h, m.x, m.y, m.label, (void*)g_probe);
 
   // A window with no message loop never gets WM_PAINT, so it would be a blank
   // rectangle in the capture - indistinguishable from "the renderer ignored

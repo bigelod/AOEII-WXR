@@ -26,6 +26,8 @@ PFN_GetKeyState g_realGetKeyState = NULL;
 PFN_GetAsyncKeyState g_realGetAsyncKeyState = NULL;
 PFN_GetKeyboardState g_realGetKeyboardState = NULL;
 PFN_SetCursorPos g_realSetCursorPos = NULL;
+typedef BOOL(WINAPI* PFN_SetForegroundWindow)(HWND);
+PFN_SetForegroundWindow g_realSetForeground = NULL;
 
 void* g_slotPeek = NULL;
 void* g_slotGet = NULL;
@@ -235,6 +237,58 @@ BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
   return (r || injected) ? TRUE : FALSE;
 }
 
+// ------------------------------------------------- display mode and focus
+//
+// The game asks Windows for 800x600 / 640x480 and leaves the desktop there, even
+// with a windowed D3D9 device. On a multi-monitor desktop that reflows every
+// window - the owner's Quest virtual display moves, the IDE loses focus, and a
+// test run costs them their workspace.
+//
+// We are a d3d9 proxy presenting into a WINDOW, so the desktop mode is not ours
+// to change. Swallow the request and report success: the game believes it
+// switched, Dd7to9 keeps its windowed device, and nothing on the desktop moves.
+volatile LONG g_displayChanges = 0;
+
+LONG WINAPI Hooked_ChangeDisplaySettingsA(DEVMODEA* dm, DWORD flags) {
+  (void)flags;
+  if (InterlockedIncrement(&g_displayChanges) == 1) {
+    Log("display: ChangeDisplaySettingsA(%lux%lu) swallowed - the desktop "
+        "stays put (we present into a window)",
+        dm ? (unsigned long)dm->dmPelsWidth : 0ul,
+        dm ? (unsigned long)dm->dmPelsHeight : 0ul);
+  }
+  return DISP_CHANGE_SUCCESSFUL;
+}
+
+LONG WINAPI Hooked_ChangeDisplaySettingsW(DEVMODEW* dm, DWORD flags) {
+  (void)flags;
+  if (InterlockedIncrement(&g_displayChanges) == 1) {
+    Log("display: ChangeDisplaySettingsW(%lux%lu) swallowed - the desktop "
+        "stays put",
+        dm ? (unsigned long)dm->dmPelsWidth : 0ul,
+        dm ? (unsigned long)dm->dmPelsHeight : 0ul);
+  }
+  return DISP_CHANGE_SUCCESSFUL;
+}
+
+// SetForegroundWindow, declined on request. A desktop test run should not take
+// focus from whatever the owner is working in; the mod posts its input, and the
+// pointer is warped, so the game does not need focus to be driven.
+bool g_nofocus = false;
+
+BOOL WINAPI Hooked_SetForegroundWindow(HWND w) {
+  if (g_nofocus) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      Log("focus: SetForegroundWindow declined (aoe2wxr_nofocus.txt) - the "
+          "desktop keeps focus");
+    }
+    return TRUE;
+  }
+  return g_realSetForeground ? g_realSetForeground(w) : FALSE;
+}
+
 BOOL WINAPI Hooked_SetCursorPos(int x, int y) {
   const BOOL r = g_realSetCursorPos ? g_realSetCursorPos(x, y) : FALSE;
   if (Verbose()) Log("game: SetCursorPos(%d,%d) -> %d", x, y, r);
@@ -263,7 +317,7 @@ int PatchUser32() {
       nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
   if (!dir.VirtualAddress) return 0;
 
-  PatchTarget targets[6] = {
+  PatchTarget targets[10] = {
       {"PeekMessageA", (void*)&Hooked_PeekMessageA, (void**)&g_realPeek,
        &g_slotPeek},
       {"GetMessageA", (void*)&Hooked_GetMessageA, (void**)&g_realGet,
@@ -276,6 +330,12 @@ int PatchUser32() {
        (void**)&g_realGetKeyboardState, NULL},
       {"SetCursorPos", (void*)&Hooked_SetCursorPos, (void**)&g_realSetCursorPos,
        NULL},
+      {"ChangeDisplaySettingsA", (void*)&Hooked_ChangeDisplaySettingsA, NULL,
+       NULL},
+      {"ChangeDisplaySettingsW", (void*)&Hooked_ChangeDisplaySettingsW, NULL,
+       NULL},
+      {"SetForegroundWindow", (void*)&Hooked_SetForegroundWindow,
+       (void**)&g_realSetForeground, NULL},
   };
   int patched = 0;
 
@@ -298,7 +358,10 @@ int PatchUser32() {
       const char* fn = (const char*)nm->Name;
       if (!fn || !fn[0]) continue;
 
-      for (int i = 0; i < 6; ++i) {
+      for (int i = 0; i < 10; ++i) {
+        // The table may be shorter than the loop bound; a NULL name here is
+        // what wedged DllMain when three entries were added (strcmp on NULL).
+        if (!targets[i].name) continue;
         if (strcmp(fn, targets[i].name) != 0) continue;
 
         if ((void*)ft->u1.Function == targets[i].replacement) {
@@ -381,6 +444,20 @@ void KeyTap(int vk) {
 
 bool MsgHookInstall() {
   if (g_slotPeek || g_slotGet) return true;
+
+  // Desktop courtesy: aoe2wxr_nofocus.txt keeps the game from taking focus, so
+  // a test run does not steal the owner's editor on another monitor. The mod
+  // posts its input and warps the pointer, so the game does not need focus to
+  // be driven - but a human playing manually does, which is why it is a file.
+  {
+    char nf[MAX_PATH];
+    _snprintf_s(nf, sizeof(nf), _TRUNCATE, "%s\\aoe2wxr_nofocus.txt",
+                ModuleDir());
+    g_nofocus = GetFileAttributesA(nf) != INVALID_FILE_ATTRIBUTES;
+    if (g_nofocus) Log("focus: nofocus marker present - the game will not take "
+                       "focus from the desktop");
+  }
+
 
   const int n = PatchUser32();
   Log("msg: input IAT hooks=%d peek=%d get=%d keystate=%d async=%d "

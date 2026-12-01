@@ -70,3 +70,40 @@ decided; the reasoning behind each is in `WORKLOG.md` and `CORRECTIONS.md`.
 - The roll SIGN for the *presented world* is a separate thing and now has its
   own switch: `aoe2wxr_roll.txt` with `-1` mirrors the camera roll (reference
   ports use -1). `camera: roll sign -1` appears in the log when it is active.
+## Presentation model (corrected by the owner, 2026-11-30)
+
+I had this wrong once, so it is written down properly.
+
+- **The 3D render stays.** XOPS displays a full 6DOF 3D scene *inside* the flat
+  quad - it is 6DOF monocular VR, not a 2D game on a screen. Our table is the
+  same idea and is the **default** presentation.
+- **The roll is a counter-rotation of the finished image**, not a replacement for
+  the 3D. It exists so the HMD's own transform cannot shear the picture when the
+  head rolls - the `SpriteRoll` idea. Applied once, to the world image.
+- **Hands are counter-rotated against that image roll** so they do not roll with
+  it. (XOPS changed its mind on this once - the code comments record a device
+  report that said rolling the hands was wrong - so treat the exact treatment as
+  a device-tuned detail, not a settled fact.)
+- **Our own UI must not be rolled.** Panels, radials and text are drawn after the
+  roll, in screen space, exactly as XOPS draws its HUD after the sprite.
+
+Open question this leaves: whether the residual squish on roll is our roll sign
+composing badly with the runtime's, or an aspect mismatch in the runtime's quad.
+`aoe2wxr_roll.txt` = `-1` is the one-variable experiment for the first; a
+screen-filling circle in our canvas is the measurement for the second.
+## Game keys and menu facts (measured on the PC, 2026-12-01)
+
+- **F10** opens/closes the main game menu.
+- **F3** pauses the game (a pause overlay, not the main menu).
+- **The title menu is 800x600 and does not present after it is drawn** - so
+  presentation cannot rely on the game presenting; our flat draw is what keeps
+  it on screen.
+- **A match runs at 1920x1080 on this desktop** (the game takes the desktop
+  resolution, not its configured 1280x1024). Loading screens stay at the match
+  resolution with 0 fps.
+- Therefore presentation state is keyed on **resolution**, not frame rate:
+  <= 800 wide means menu/movie, anything larger means a match. A paused or
+  loading match must not drop to flat.
+- Clicks to reach a match (800x600 client space, in order as observed):
+  (441,349), (570,357), (365,87), (537,171), (79,564) - intent not yet
+  confirmed by the owner, so they are coordinates only, not a script.
