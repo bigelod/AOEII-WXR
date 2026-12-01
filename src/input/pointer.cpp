@@ -11,11 +11,23 @@
 #include "../render/table.h"
 #include "../xr/client.h"
 #include "cursor_hook.h"
+#include "msg_hook.h"
+
+// Defined in d3d9_proxy.cpp: is the GAME presenting right now? False at a menu
+// (the menu stops presenting) and true in a match.
+extern "C" int AeGameIdle();
 
 namespace wxr {
 namespace {
 
 PointerHit g_hit = {false, -1, {0, 0, 0}, 0.0f, 0.0f, 0, 0};
+
+// Last pixel the ray actually struck. At a menu the player often looks level,
+// the ray sails over the table and g_hit.px/py stay 0 - a click would then be
+// posted at the top-left corner. Carrying the last real hit means a click lands
+// where the pointer last was, which is what the player saw.
+int g_lastPx = -1;
+int g_lastPy = -1;
 unsigned g_w = 0;
 unsigned g_h = 0;
 bool g_loggedInjection = false;
@@ -71,7 +83,48 @@ void SendKey(int x11) {
   Log("inputapi: key %d %s", x11, ok ? "sent" : "FAILED");
 }
 
+// Menus ignore InputAPI button injection: measured 2026-11-30, 46 clicks sent
+// at the title screen and ZERO button messages reached the game's pump, while
+// the same injection commands units in a match. What the title screen does
+// answer is a posted message - it is how our intro skip works there.
+//
+// The game's own client area is the coordinate space, which is exactly what
+// g_hit.px/py already are (pointer maps to the frame texture, 800x600, and in
+// fullscreen client == that space).
+void PostClickAt(int px, int py, bool right) {
+  const HWND w = CursorHookGameWindow();
+  if (!w) {
+    Log("pointer: no game window - click dropped");
+    return;
+  }
+  const LPARAM at = MAKELPARAM(px, py);
+  PostMessageA(w, WM_MOUSEMOVE, 0, at);
+  PostMessageA(w, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN,
+               right ? MK_RBUTTON : MK_LBUTTON, at);
+  // A frame or two between down and up: the menu samples state per frame, and
+  // a pair that arrives inside one frame can read as no click at all.
+  Sleep(30);
+  PostMessageA(w, right ? WM_RBUTTONUP : WM_LBUTTONUP, 0, at);
+  Log("pointer: %s click POSTED to the game window at (%d,%d)",
+      right ? "RIGHT" : "LEFT", px, py);
+}
+
 void SendClick(bool right) {
+  // Where to click: the live hit if there is one, else the last real one.
+  int px = g_hit.valid ? g_hit.px : g_lastPx;
+  int py = g_hit.valid ? g_hit.py : g_lastPy;
+  if (px < 0 || py < 0) {
+    Log("pointer: click with no hit and no history - dropped");
+    return;
+  }
+
+  // Menu (game not presenting): post the message. Match (presenting): InputAPI,
+  // which is proven there.
+  if (AeGameIdle()) {
+    PostClickAt(px, py, right);
+    return;
+  }
+
   static SOCKET sock = INVALID_SOCKET;
   static bool wsa = false;
   if (!wsa) {
@@ -173,13 +226,39 @@ void PointerUpdate() {
   }
   prevGrip = grip;
 
-  // Right stick click -> H (go to Town Center). Index 13 is the right stick
-  // button; 14-17 are its directions. X11 keycode 43 is H (Xc keycodes are
-  // physical positions, not ASCII).
-  static bool prevStickClick = false;
+  // Right stick click -> idle villager (tap) or Town Center (hold).
+  //
+  // Owner's call, 2026-11-30: finding an idle villager is the more frequent
+  // action, so the SHORT press is "." (VK_OEM_PERIOD) and holding the button
+  // sends H. Both go out as real key messages (the channel proven to reach this
+  // game) plus a state pulse, because InputAPI keyboard does not reach it.
+  const int kVkIdle = VK_OEM_PERIOD;  // "." cycles idle villagers
+  static bool stickDown = false;
+  static bool stickConsumed = false;
+  static DWORD stickDownAt = 0;
   const bool stickClick = Pressed(st, 13);
-  if (stickClick && !prevStickClick) SendKey(43);
-  prevStickClick = stickClick;
+
+  if (stickClick && !stickDown) {
+    stickDown = true;
+    stickConsumed = false;
+    stickDownAt = GetTickCount();
+  } else if (!stickClick && stickDown) {
+    stickDown = false;
+    if (!stickConsumed) {
+      KeyTap(kVkIdle);
+      KeyPulse(kVkIdle, 12);
+      Log("input: right stick tap -> idle villager");
+    }
+  }
+
+  // Held past the threshold: it is H, and the release must not also send the
+  // idle-villager key. 400 ms is long enough not to trigger on a careless tap.
+  if (stickDown && !stickConsumed && (GetTickCount() - stickDownAt) >= 400) {
+    KeyTap('H');
+    KeyPulse('H', 12);
+    stickConsumed = true;
+    Log("input: right stick hold -> H (Town Center)");
+  }
 
   const XrPose& hand = active ? st.right : st.left;
   const TableGeom& t = Table();
@@ -234,6 +313,8 @@ void PointerUpdate() {
     if (g_hit.py < 0) g_hit.py = 0;
     if (g_hit.px >= (int)g_w) g_hit.px = (int)g_w - 1;
     if (g_hit.py >= (int)g_h) g_hit.py = (int)g_h - 1;
+    g_lastPx = g_hit.px;  // remembered for clicks fired when the ray misses
+    g_lastPy = g_hit.py;
     DriveGameCursor(g_hit.px, g_hit.py);
   }
 }

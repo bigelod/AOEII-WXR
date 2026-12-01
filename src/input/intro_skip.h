@@ -1,37 +1,51 @@
-// AOEII-WXR - skip the startup movies, once, when the game window is up.
+// AOEII-WXR - skip the startup movies.
 //
-// Why it exists: AoE2 1.0c plays four AVIs from Avi\ at startup (AGE2.AVI is
-// 40 MB on its own) and there is no config file or command-line switch for
-// them - Avi.txt is a marker containing its own name. Removing the folder is
-// worse than useless: measured, the game creates its device, presents one
-// frame and then blocks forever on the missing movie, black.
+// Why it exists: AoE2 1.0c plays AVIs from Avi\ at startup and there is no
+// config file or command-line switch for them. The codec (Indeo IV50) is
+// absent, so the player sits on a black frame or exits. Removing the folder is
+// worse than useless: measured, the game creates its device, presents one frame
+// and then blocks forever on the missing movie, black.
 //
-// So the skip is a single ESC, sent once the window is drawing. Two transports,
-// and which one is used is decided by whether this is a headset - not by a
-// setting a player could get wrong:
+// HOW THE MOVIE IS ACTUALLY DISMISSED (measured 2026-11-30 on the desktop):
 //
-//   Z:\ exists      -> XrApi 0.5 InputAPI, K,9, to 127.0.0.1:7728. This is the
-//                      shipped path. It is the runtime's own supported input
-//                      channel, and it is what Docs/general_wxr/PC_INPUT.md
-//                      3.3 prescribes for discrete keys.
-//   Z:\ absent      -> PC DEBUG ONLY: a synthetic ESC via keybd_event. Cannot
-//                      run on a headset, because a headset always has Z:\, so
-//                      the rule "impossible to enter from a headset-only
-//                      session" holds by construction rather than by a flag.
+//   The movie runs in its own window (class AVIWnd32) owned by the
+//   Video-for-Windows player and is pumped by GetMessageA. While it is up the
+//   game calls GetKeyboardState ZERO times - so writing the keyboard state
+//   array does nothing, which is why a KeyPulse does not skip the intro.
 //
-// X11 KEY_ESC is 9 (WINLATORXR_DESC.md, InputAPI). The 50 ms press-and-release
-// is the runtime's, not ours, which is exactly right for a one-shot key.
+//   What works is a MESSAGE: PostMessage(WM_KEYDOWN, VK_RETURN) plus a click,
+//   sent to that window. It needs no focus and no input transport, so it works
+//   in the container as well as on the desktop, and it works in passive mode.
+//
+// The InputAPI left click is kept ONLY as a fallback, and only when the intro is
+// still up after six seconds: on the headset it is the one transport already
+// proven, and it costs a couple of menu clicks if the posted message turns out
+// not to arrive.
+//
+// Deliberately driven by its own clock, not by Present: while the movie plays
+// there are no frames at all, so anything hung off Present can never run. That
+// is the same trap the EULA dialog had.
 
 #pragma once
 
 namespace wxr {
 
-// Decide the transport and write the InputAPI handshake files if this is a
-// headset. Called from DllMain; does no sends.
-void IntroSkipInit();
+// Decide the transport, write the InputAPI handshake files if this is a
+// headset, and start the EULA dismisser. Called from DllMain; does no sends.
+//
+// passive: no InputAPI client at all (no version file, no outbound packets).
+// The posted-message skip still runs - otherwise passive mode cannot reach a
+// menu, because the licence dialog appears before any device exists.
+void IntroSkipInit(bool passive);
 
-// Called from Present. Fires once, ~2 s after the first presented frame, so the
-// window exists and the movie has started.
+// Report the GAME's own mode (the size it asked DirectDraw for), from the
+// CreateDevice/Reset hooks. The startup movie is 640x480 and the menu is
+// 800x600, so this is how the skip knows when to stop poking - the canvas
+// override does not change these numbers, and a timer cannot know.
+void IntroSkipNoteMode(unsigned w, unsigned h);
+
+// Called from Present. Arms the skip, 2 s after the first presented frame, so
+// the window exists and the movie has started. Also driven from a thread.
 void IntroSkipTick();
 
 // Best effort: remove input_version. DLL_PROCESS_DETACH may not run on device

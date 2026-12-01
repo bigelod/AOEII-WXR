@@ -18,8 +18,9 @@ namespace {
 
 enum Transport {
   kNone = 0,
-  kInputApi,   // headset: XrApi 0.5 InputAPI
-  kPcDebug     // desktop: synthetic key, debug only
+  kInputApi,   // headset: posted messages, plus an InputAPI click fallback
+  kPcDebug,    // desktop: posted messages only
+  kPostOnly    // passive: posted messages, never an InputAPI client
 };
 
 enum State {
@@ -31,10 +32,12 @@ enum State {
 };
 
 Transport g_transport = kNone;
+bool g_passiveMode = false;
+unsigned g_gameW = 0;   // the game's own mode, reported by the device hooks
+unsigned g_gameH = 0;
 State g_state = kIdle;
 DWORD g_t0 = 0;
 bool g_wsa = false;
-bool g_warnedForeground = false;
 
 char g_handshakeDir[MAX_PATH] = {0};
 char g_versionPath[MAX_PATH] = {0};
@@ -45,31 +48,7 @@ char g_noSkipPath[MAX_PATH] = {0};
 // 2 s is past the black pre-roll so the ESC lands on the movie rather than
 // nowhere. One press is enough - confirmed by the owner on the desktop.
 const DWORD kDelayMs = 2000;
-const DWORD kHoldMs = 120;
 const DWORD kGiveUpMs = 15000;
-
-// A synthetic keystroke goes to the FOREGROUND window, not to the game. If a
-// human alt-tabbed to their editor, an unguarded ESC types into it - which is
-// not a hypothetical, it happened while this was being written. So the debug
-// path only ever fires when this process owns the foreground window.
-bool GameIsForeground() {
-  HWND fg = GetForegroundWindow();
-  if (!fg) return false;
-
-  // Compare against the game's OWN render window when we know it. A modal
-  // dialog - the EULA, an error box - belongs to the same process, so a
-  // process-id test passes for it, and an ESC delivered to the EULA dialog
-  // means DECLINE. That is exactly what happened on 2026-11-29: the skip
-  // cancelled the licence dialog, the game then failed to initialise and
-  // reported "Could not initialize graphics system ... DirectDraw". A guard
-  // that cannot tell the game from its own dialog is not a guard.
-  const HWND game = CursorHookGameWindow();
-  if (game) return fg == game;
-
-  DWORD pid = 0;
-  GetWindowThreadProcessId(fg, &pid);
-  return pid == GetCurrentProcessId();
-}
 
 void WriteFileText(const char* path, const char* text) {
   HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
@@ -149,27 +128,46 @@ void SendInputApiEscape() {
   if (sent == SOCKET_ERROR)
     Log("skip: InputAPI send failed err=%d", WSAGetLastError());
   else
-    Log("skip: InputAPI left click sent to 127.0.0.1:7728 (clicks skip cutscenes; K,9 does not)");
+    Log("skip: InputAPI left click sent to 127.0.0.1:7728 (fallback only)");
 }
-
-DWORD WINAPI EscapeUpThread(LPVOID) {
-  Sleep(kHoldMs);
-  INPUT in;
-  ZeroMemory(&in, sizeof(in));
-  in.type = INPUT_KEYBOARD;
-  in.ki.wVk = VK_ESCAPE;
-  in.ki.wScan = (WORD)MapVirtualKeyA(VK_ESCAPE, MAPVK_VK_TO_VSC);
-  in.ki.dwFlags = KEYEVENTF_KEYUP;
-  SendInput(1, &in, sizeof(INPUT));
-  Log("skip: PC DEBUG synthetic ESC up");
-  return 0;
-}
-
 // The intro plays in a 640x480 window while the desktop is larger, so a click
 // at the current cursor position may land outside it and do nothing. Warp to
 // the centre of the game's own client area first, every time.
+bool SameProcess(HWND w) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(w, &pid);
+  return pid == GetCurrentProcessId();
+}
+
+// The startup movie is its OWN window (class AVIWnd32, 320x240) drawn by the
+// Video-for-Windows player, not by the game's DirectDraw surface. A click aimed
+// at the game window's centre can miss it entirely, which is why the skip
+// targets the video window when one exists.
+struct VideoSearch {
+  HWND video;
+};
+
+BOOL CALLBACK FindVideoProc(HWND w, LPARAM lp) {
+  // Deliberately NOT filtered on IsWindowVisible. Measured 2026-11-30 at
+  // 1400x1400: Dd7to9 scales the frame, so the movie is drawn through the game
+  // window and AVIWnd32 exists but is HIDDEN - while it is still the window
+  // whose message queue aborts playback. A visibility test called that "no
+  // intro" and the skip never fired.
+  if (!SameProcess(w)) return TRUE;
+  char cls[64] = {0};
+  GetClassNameA(w, cls, sizeof(cls));
+  if (_stricmp(cls, "AVIWnd32") == 0) {
+    ((VideoSearch*)lp)->video = w;
+    return FALSE;
+  }
+  return TRUE;
+}
+
 void WarpToGameCentre() {
-  const HWND w = CursorHookGameWindow();
+  VideoSearch vs = {NULL};
+  EnumWindows(FindVideoProc, (LPARAM)&vs);
+
+  const HWND w = vs.video ? vs.video : CursorHookGameWindow();
   if (!w) return;
   RECT r;
   if (!GetClientRect(w, &r)) return;
@@ -177,72 +175,176 @@ void WarpToGameCentre() {
   if (!ClientToScreen(w, &p)) return;
   ClipCursor(NULL);
   SetCursorPos(p.x, p.y);
+  if (vs.video) Log("skip: warp target is the video window");
 }
 
-DWORD WINAPI InputApiSkipThread(LPVOID) {
-  // Three presses, 700 ms apart. The intro panel tolerates repeats and this
-  // survives the first one landing in a dead moment - which is what a single
-  // press did on device.
-  // Enter through the game's own key array - InputAPI keyboard does not
-  // reach this game, but it reads GetKeyboardState, which we own.
-  for (int i = 0; i < 3; ++i) {
-    // Key delivery through GetKeyboardState is not wired yet: KeyPulse lives
-    // inside msg_hook's anonymous namespace and does not link. Until it is
-    // exported properly, the skip stays on InputAPI (which does not reach the
-    // game) plus a click.
-    WarpToGameCentre();
-    Sleep(80);
-    SendInputApiEscape();
-    Sleep(700);
+// The movie is played by the Video-for-Windows player in its own window, and
+// that player reads its MESSAGE QUEUE, not the keyboard-state array. Measured
+// 2026-11-30: while the movie is up the game calls GetKeyboardState zero times,
+// while the AVI window pumps GetMessageA continuously - and the runtime's own
+// Enter (which injects into the queue) clears the intro, whereas a keyboard-state
+// pulse does not. So the skip posts messages.
+bool VideoWindowPresent() {
+  VideoSearch vs = {NULL};
+  EnumWindows(FindVideoProc, (LPARAM)&vs);
+  return vs.video != NULL;
+}
+
+// Post Return and a left click to the movie window (or the game window when the
+// player has not created its own). Nothing here needs focus: these are our own
+// process's windows, and a posted message is delivered whether or not the
+// window is foreground - which is exactly what the headset needs, where the
+// container's focus rules are not ours to control.
+void PokeWindow(HWND w) {
+  if (!w) return;
+  RECT r;
+  GetClientRect(w, &r);
+  const LPARAM at = MAKELPARAM((r.right - r.left) / 2, (r.bottom - r.top) / 2);
+  PostMessageA(w, WM_KEYDOWN, VK_RETURN, 0x001C0001);
+  PostMessageA(w, WM_KEYUP, VK_RETURN, (LPARAM)0xC01C0001);
+  PostMessageA(w, WM_LBUTTONDOWN, MK_LBUTTON, at);
+  PostMessageA(w, WM_LBUTTONUP, 0, at);
+}
+
+// Post to BOTH the movie player and the game window. Which one owns the
+// playback depends on how the frame is being presented: at 800x600 the movie
+// has its own visible window, at 1400x1400 it is drawn through the game window.
+// Return at the title screen does nothing (that menu is mouse-driven), so the
+// duplicate is harmless.
+bool PokeIntroWindow() {
+  VideoSearch vs = {NULL};
+  EnumWindows(FindVideoProc, (LPARAM)&vs);
+  const HWND game = CursorHookGameWindow();
+  PokeWindow(vs.video);
+  if (game != vs.video) PokeWindow(game);
+  return vs.video != NULL || game != NULL;
+}
+
+int GameClientWidth() {
+  const HWND w = CursorHookGameWindow();
+  if (!w) return 0;
+  RECT r;
+  if (!GetClientRect(w, &r)) return 0;
+  return r.right - r.left;
+}
+
+// One watcher for both platforms, driven by its own clock.
+//
+// The movie player reads its MESSAGE QUEUE, not the keyboard-state array:
+// measured 2026-11-30, the game calls GetKeyboardState ZERO times while a movie
+// is up, its AVI window pumps GetMessageA continuously, and posting Return is
+// what clears it (verified on the desktop). So posted messages first.
+//
+// If this environment ignores posted messages too, the InputAPI click is the
+// fallback - it is the one transport proven on the headset. That costs a menu
+// click at worst, and only when the intro is still up six seconds in.
+DWORD WINAPI SkipWatchThread(LPVOID) {
+  // The InputAPI client is set up HERE, not in DllMain: WSAStartup under the
+  // loader lock is what killed age2_x1 before it ever made a device.
+  if (g_transport == kInputApi && !g_wsa) {
+    WSADATA wsa;
+    g_wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    WriteHandshake();
+    Log("skip: InputAPI client ready (wsa=%d) - set up off the loader lock",
+        g_wsa ? 1 : 0);
   }
 
-  // input_version STAYS while MODE_VR = 1 (owner's rule, 2026-11-29): an
-  // InputAPI client is present for as long as we are in VR. It is removed only
-  // when we switch to MODE_VR = 0 for menus, where the runtime's own mouse and
-  // keys must work normally again.
-  Log("skip: InputAPI clicks sent 3x (input_version kept while MODE_VR=1)");
+  // Poke on a SCHEDULE, not on a window class or a resolution.
+  //
+  // Measured on the desktop in both layouts:
+  //   800x600  - the movie has its own visible AVIWnd32 window;
+  //   1400x1400 - Dd7to9 scales the frame, the movie is drawn through the game
+  //               window and AVIWnd32 exists but is HIDDEN.
+  // A visibility or size test therefore reports "no intro" in the second case
+  // and the skip never fires. A bounded schedule covers both, and Return at the
+  // title screen does nothing at all (that menu is mouse-driven), so the worst
+  // case is a few harmless keys.
+  const DWORD t0 = GetTickCount();
+  int pokes = 0, clicks = 0;
+  DWORD lastClick = 0;
+  bool sawMovie = false;
+
+  while (GetTickCount() - t0 < 12000) {
+    // The movie is 640x480 and the menu is 800x600 (measured, both titles).
+    // Note the shape of startup: CreateDevice arrives at the MENU size, and the
+    // 640x480 movie only follows on a Reset - so "poke until the mode is the
+    // menu size" would stop before the movie ever started.
+    const bool movieMode = (g_gameW == 640 && g_gameH == 480);
+    if (movieMode) sawMovie = true;
+
+    // Once the movie has been seen and the game has moved off it, there is
+    // nothing left to skip and every further click lands on menu items.
+    if (sawMovie && !movieMode) {
+      Log("skip: game moved on to %ux%u - stopping after %d posted messages",
+          g_gameW, g_gameH, pokes);
+      return 0;
+    }
+
+    // Poke in the movie, and also when the movie player owns a window (some
+    // layouts keep the game at 800x600 while the AVI window plays).
+    if (movieMode || VideoWindowPresent()) {
+      PokeIntroWindow();
+      ++pokes;
+    }
+
+    const DWORD now = GetTickCount();
+    // InputAPI click fallback, only where an InputAPI client exists (never in
+    // passive), and only if the messages have not done the job by 6 s.
+    if (g_transport == kInputApi && (now - t0) >= 6000 &&
+        now - lastClick >= 1500 && clicks < 6) {
+      WarpToGameCentre();
+      Sleep(100);
+      SendInputApiEscape();  // InputAPI left click
+      lastClick = now;
+      ++clicks;
+    }
+    Sleep(500);
+  }
+
+  Log("skip: finished poking (%d posted messages, %d InputAPI clicks) - if the "
+      "title screen is up and the movies are not, this is the normal case",
+      pokes, clicks);
   return 0;
 }
 
-void FireDown() {
-  if (g_transport == kInputApi) {
-    HANDLE t = CreateThread(NULL, 0, InputApiSkipThread, NULL, 0, NULL);
-    if (t) CloseHandle(t);
-    g_state = kDone;
-    return;
+const char* TransportName() {
+  switch (g_transport) {
+    case kInputApi:  return "posted messages + InputAPI click fallback";
+    case kPostOnly:  return "posted messages only (passive)";
+    case kPcDebug:   return "posted messages (desktop)";
+    default:         return "disabled";
   }
+}
 
-  // PC debug only. The game reads its keys through GetAsyncKeyState
-  // (Stage A), so the key must be held across at least one of its polls.
-  //
-  // The release runs on its own short-lived thread, NOT on the next Present:
-  // measured, Present can tick 2.5 s apart while the startup movie owns the
-  // screen through an overlay, so a Present-driven release held ESC down for
-  // two and a half seconds - long enough for the game to see several presses.
-  //
-  // SendInput rather than keybd_event: identical for a plain window, but the
-  // scan code is populated, so it is also visible to a DirectInput device -
-  // which this game may well be using, since it carries DirectInputCreateEx
-  // and dinput.dll and loads them dynamically.
-  INPUT in;
-  ZeroMemory(&in, sizeof(in));
-  in.type = INPUT_KEYBOARD;
-  in.ki.wVk = VK_ESCAPE;
-  in.ki.wScan = (WORD)MapVirtualKeyA(VK_ESCAPE, MAPVK_VK_TO_VSC);
-  in.ki.dwFlags = 0;
-  SendInput(1, &in, sizeof(INPUT));
-
-  HANDLE t = CreateThread(NULL, 0, EscapeUpThread, NULL, 0, NULL);
+void FireDown() {
+  // One watcher on both platforms. Only the embedded fallback differs, and it
+  // is baked into the watcher (InputAPI click), so there is nothing to choose
+  // here any more.
+  HANDLE t = CreateThread(NULL, 0, SkipWatchThread, NULL, 0, NULL);
   if (t) CloseHandle(t);
   g_state = kDone;
-  Log("skip: PC DEBUG synthetic ESC down (no Z:\\ - not a headset)");
+  Log("skip: watcher started (transport=%s)", TransportName());
 }
 
 }  // namespace
 
 DWORD WINAPI EulaThread(LPVOID);
 
-void IntroSkipInit() {
+// Present cannot drive the skip: while the movie plays there are NO frames at
+// all - the AVI window is painted by the Video-for-Windows player, not by the
+// D3D9 device - so a Present-driven skip can never fire. Same trap as the EULA
+// dialog: the handler depended on the thing it was supposed to unblock. This
+// polls instead, which is why it works.
+DWORD WINAPI SkipTickThread(LPVOID) {
+  for (int i = 0; i < 600; ++i) {  // ~2 minutes, then stop asking
+    IntroSkipTick();
+    Sleep(200);
+  }
+  return 0;
+}
+
+void IntroSkipInit(bool passive) {
+  g_passiveMode = passive;
   HMODULE self = NULL;
   GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                          GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -256,16 +358,26 @@ void IntroSkipInit() {
     return;
   }
 
-  if (GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES) {
+  if (g_passiveMode) {
+    // Passive: no InputAPI client, no version file, no outbound packets. The
+    // posted-message skip still runs - the licence dialog appears before any
+    // device exists, so without it passive mode cannot even reach a menu.
+    g_transport = kPostOnly;
+    Log("skip: transport=posted messages only (passive)");
+  } else if (GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES) {
     g_transport = kInputApi;
-    WSADATA wsa;
-    g_wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-    WriteHandshake();
-    Log("skip: transport=InputAPI (headset) dir=%s wsa=%d", g_handshakeDir,
-        g_wsa ? 1 : 0);
+    // WSAStartup is DEFERRED to the skip thread on purpose. Called here it runs
+    // under the loader lock, and measured on hardware 2026-11-30: age2_x1 dies
+    // at ~2 s, before Direct3DCreate9, in every mode that starts an InputAPI
+    // client - while passive, which starts none, reaches CreateDevice happily.
+    // A nohooks run (drawing on, input hooks off) died too, which isolates it
+    // to this and nothing else.
+    Log("skip: transport=InputAPI fallback + posted messages (headset) dir=%s "
+        "(socket setup deferred until the skip thread runs)",
+        g_handshakeDir);
   } else {
     g_transport = kPcDebug;
-    Log("skip: transport=PC DEBUG synthetic key (no Z:\\ - desktop only)");
+    Log("skip: transport=posted messages (no Z:\\ - desktop)");
   }
 
   // Dismiss the licence dialog whatever else happens; it blocks start-up.
@@ -273,6 +385,10 @@ void IntroSkipInit() {
   if (eula) CloseHandle(eula);
 
   g_state = kWaitWindow;
+
+  // Drive the skip from its own clock, not from Present (see SkipTickThread).
+  HANDLE tick = CreateThread(NULL, 0, SkipTickThread, NULL, 0, NULL);
+  if (tick) CloseHandle(tick);
 }
 
 // The EULA dialog, dismissed automatically.
@@ -348,6 +464,11 @@ DWORD WINAPI EulaThread(LPVOID) {
   return 0;
 }
 
+void IntroSkipNoteMode(unsigned w, unsigned h) {
+  g_gameW = w;
+  g_gameH = h;
+}
+
 void IntroSkipTick() {
   TryAcceptEula();
 
@@ -366,19 +487,14 @@ void IntroSkipTick() {
       if ((now - g_t0) >= kDelayMs) {
         if ((now - g_t0) > kGiveUpMs) {
           g_state = kDone;
-          Log("skip: gave up after %lu s - the game window never became the "
-              "foreground window",
+          Log("skip: gave up after %lu s - no key ever reached the game",
               (unsigned long)(kGiveUpMs / 1000));
-        } else if (g_transport == kInputApi) {
-          // The runtime injects on the Android side; focus is not ours to
-          // care about here.
+        } else {
+          // One press fires the whole attempt asynchronously, so this state
+          // moves straight to done.
           FireDown();
-        } else if (GameIsForeground()) {
-          FireDown();
-        } else if (!g_warnedForeground) {
-          g_warnedForeground = true;
-          Log("skip: foreground window belongs to another process - holding the "
-              "synthetic ESC until the game is focused (PC debug path only)");
+          g_state = kDone;
+          Log("skip: watcher firing (%s)", TransportName());
         }
       }
       break;

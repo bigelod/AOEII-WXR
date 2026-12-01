@@ -16,6 +16,7 @@
 // them changes what appears on screen.
 
 #include <windows.h>
+#include <mmsystem.h>   // timeBeginPeriod: 1 ms sleeps for the 72 Hz pump
 #include <d3d9.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 #include "input/cursor_hook.h"
 #include "input/intro_skip.h"
 #include "input/msg_hook.h"
+#include "probe_window.h"
 #include "xr/client.h"
 #include "render/composite.h"
 #include "input/pointer.h"
@@ -39,6 +41,9 @@ HMODULE g_real = NULL;
 const int kIDirect3D9_CreateDevice = 16;
 const int kIDirect3DDevice9_Reset = 16;
 const int kIDirect3DDevice9_Present = 17;
+const int kIDirect3DDevice9_StretchRect = 34;  // measured against d3d9.h order
+const int kIDirect3DSwapChain9_Present = 3;   // QI, AddRef, Release, Present
+const int kIDirect3DDevice9Ex_ResetEx = 132;  // after the D3D9 method set
 
 typedef IDirect3D9*(WINAPI* PFN_Direct3DCreate9)(UINT);
 typedef HRESULT(WINAPI* PFN_Direct3DCreate9Ex)(UINT, IDirect3D9Ex**);
@@ -52,16 +57,244 @@ typedef HRESULT(STDMETHODCALLTYPE* PFN_Present)(IDirect3DDevice9*,
                                                 HWND, const RGNDATA*);
 typedef HRESULT(STDMETHODCALLTYPE* PFN_Reset)(IDirect3DDevice9*,
                                               D3DPRESENT_PARAMETERS*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_StretchRect)(IDirect3DDevice9*,
+                                                    IDirect3DSurface9*,
+                                                    const RECT*,
+                                                    IDirect3DSurface9*,
+                                                    const RECT*, D3DTEXTUREFILTERTYPE);
 
 PFN_CreateDevice g_realCreateDevice = NULL;
 PFN_Present g_realPresent = NULL;
 PFN_Reset g_realReset = NULL;
+PFN_StretchRect g_realStretch = NULL;
+typedef HRESULT(STDMETHODCALLTYPE* PFN_SwapPresent)(IDirect3DSwapChain9*,
+                                                    const RECT*, const RECT*,
+                                                    HWND, const RGNDATA*,
+                                                    DWORD);
+PFN_SwapPresent g_realSwapPresent = NULL;
+long g_swapPresents = 0;
+
+// Does Dd7to9 present through an ADDITIONAL swap chain rather than the device?
+// If it does, those frames never pass through Hooked_Present - which is exactly
+// what a "the table flashes back to 2D" report looks like. This hook exists to
+// answer that with a count before anything is built on the assumption.
+HRESULT STDMETHODCALLTYPE Hooked_SwapPresent(IDirect3DSwapChain9* self,
+                                             const RECT* src, const RECT* dst,
+                                             HWND wnd, const RGNDATA* dirty,
+                                             DWORD flags) {
+  const long n = InterlockedIncrement(&g_swapPresents);
+  if (n == 1)
+    wxr::Log("swapchain: Present reached - Dd7to9 presents through a swap "
+             "chain, so those frames bypass the device hook");
+  else if ((n % 600) == 0)
+    wxr::Log("swapchain: %ld presents", n);
+  if (!g_realSwapPresent) return D3DERR_INVALIDCALL;
+  return g_realSwapPresent(self, src, dst, wnd, dirty, flags);
+}
+
+bool PatchSlot(void* iface, int index, void* replacement, void** original);
+
+// Hook the swap chain object itself (slot 3 of IDirect3DSwapChain9).
+void HookSwapChain(IDirect3DSwapChain9* chain) {
+  if (!chain) return;
+  void** vtbl = *(void***)chain;
+  if (vtbl[kIDirect3DSwapChain9_Present] == (void*)&Hooked_SwapPresent) return;
+  if (PatchSlot(chain, kIDirect3DSwapChain9_Present, (void*)&Hooked_SwapPresent,
+                (void**)&g_realSwapPresent)) {
+    wxr::Log("swapchain: hooked Present=%d", g_realSwapPresent ? 1 : 0);
+  }
+}
+
+// What the WRAPPER does with our bigger backbuffer, observed rather than
+// configured.
+//
+// We no longer trust dxwrapper.ini for anything: measured 2026-11-30, the same
+// build of Dd7to9 both stretched the game to the canvas and blitted it 1:1 in
+// the corner, depending on settings we cannot control on device (and must not
+// assume). So watch the device: if the wrapper scales the game surface into the
+// backbuffer we will see it, and the capture follows the fact.
+volatile LONG g_wrapperScales = -1;  // -1 unknown, 0 1:1, 1 stretched
+long g_stretchLogged = 0;
+bool g_inOurStretch = false;
 
 bool g_passive = false;  // logging only: no hooks, no VR, no drawing
 bool g_nohooks = false;  // active, but WITHOUT the input hooks
 bool g_nodraw = false;   // active, but WITHOUT our drawing
 bool g_probe = true;  // S3: draw a visible rectangle. See ReadFlags().
 long g_presents = 0;
+
+// ---------------------------------------------------------------- canvas
+//
+// The game's DirectDraw mode is what it is - 640x480 for the movies, 800x600
+// for the menu, whatever the player chose in a match - and Dd7to9 performs the
+// mode switches that startup depends on. Enlarging the D3D9 DEVICE underneath
+// is invisible to both: the game keeps its surface, its mode list and its
+// switches, Dd7to9 keeps blitting 1:1 at the top-left, and we present a bigger
+// frame with the game's smaller one on the table.
+//
+// This is deliberately NOT DdrawOverride: doing it at the wrapper level
+// suppresses the mode switches and the game never leaves the movies
+// (CORRECTIONS C16, measured).
+int g_canvasW = 0;
+int g_canvasH = 0;
+bool g_windowed = true;  // from the game's own present parameters
+int g_srcW = 0;  // what the game asked for, per CreateDevice/Reset
+int g_srcH = 0;
+
+// ---------------------------------------------------------------- idle pump
+//
+// MEASURED 2026-11-30: at the main menu the game stops calling Present within a
+// couple of seconds and then presents NOTHING - not on mouse movement, not on
+// hover. Our table, our pointer and the sync pixel all live inside Present, so
+// a menu is a frozen photograph and head tracking has nothing to redraw. That
+// is the "stuck table" the owner reported, and it is a 1999 DirectDraw menu
+// behaving normally.
+//
+// So: when the game has been silent for a moment, present the frame ourselves.
+// Opt-in while it is proven (aoe2wxr_freerun.txt), because it means a second
+// thread touching the device.
+bool g_freerun = false;
+IDirect3DDevice9* g_dev = NULL;  // an AddRef is held while we use it
+DWORD g_lastGamePresentMs = 0;   // last present the GAME made (never ours)
+DWORD g_firstGamePresentMs = 0;  // startup gate for the idle pump
+long g_idlePresents = 0;
+int g_pumpFailures = 0;
+CRITICAL_SECTION g_presentLock;
+volatile LONG g_lockInit = 0;
+
+// ------------------------------------------------------------ our swap chain
+//
+// The game's device is left exactly as the game asked for it. Our presentation
+// goes through an ADDITIONAL swap chain on the SAME window, drawn after the
+// game's own present, so it covers the whole client and the runtime (which
+// captures the target window in VR mode) sees our canvas rather than the game's
+// 800x600 corner.
+//
+// Measured before this: Dd7to9 presents only the game's rectangle of whatever
+// device it is given, so enlarging the device was useless - the extra pixels
+// never reached the window (CORRECTIONS C17).
+IDirect3DSwapChain9* g_chain = NULL;
+IDirect3DSurface9* g_chainBack = NULL;
+UINT g_chainW = 0;
+UINT g_chainH = 0;
+bool g_chainFailed = false;
+
+void ReleaseCanvasChain() {
+  if (g_chainBack) {
+    g_chainBack->Release();
+    g_chainBack = NULL;
+  }
+  if (g_chain) {
+    g_chain->Release();
+    g_chain = NULL;
+  }
+  g_chainW = g_chainH = 0;
+}
+
+bool CreateCanvasChain(IDirect3DDevice9* dev, HWND wnd) {
+  if (!dev || g_canvasW <= 0 || g_canvasH <= 0 || !wnd) return false;
+  if (g_chain) return true;
+  if (g_chainFailed) return false;
+
+  D3DPRESENT_PARAMETERS pp;
+  ZeroMemory(&pp, sizeof(pp));
+  pp.Windowed = TRUE;
+  pp.hDeviceWindow = wnd;
+  pp.BackBufferWidth = (UINT)g_canvasW;
+  pp.BackBufferHeight = (UINT)g_canvasH;
+  pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+  pp.BackBufferCount = 1;
+  pp.MultiSampleType = D3DMULTISAMPLE_NONE;
+  pp.MultiSampleQuality = 0;
+  pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+  pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+
+  const HRESULT hr = dev->CreateAdditionalSwapChain(&pp, &g_chain);
+  if (FAILED(hr) || !g_chain) {
+    g_chain = NULL;
+    g_chainFailed = true;
+    wxr::Log("canvas: CreateAdditionalSwapChain %dx%d FAILED hr=0x%08lx - "
+             "staying on the game's swap chain",
+             g_canvasW, g_canvasH, (unsigned long)hr);
+    return false;
+  }
+  if (FAILED(g_chain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &g_chainBack)) ||
+      !g_chainBack) {
+    wxr::Log("canvas: our swap chain has no backbuffer");
+    ReleaseCanvasChain();
+    g_chainFailed = true;
+    return false;
+  }
+  g_chainW = (UINT)g_canvasW;
+  g_chainH = (UINT)g_canvasH;
+  wxr::Log("canvas: own swap chain %ux%u on the game window - this is what the "
+           "runtime should capture",
+           g_chainW, g_chainH);
+  return true;
+}
+
+void EnsurePresentLock() {
+  if (InterlockedCompareExchange(&g_lockInit, 1, 0) == 0)
+    InitializeCriticalSection(&g_presentLock);
+}
+void ApplyCanvasSize(D3DPRESENT_PARAMETERS* pp, const char* when) {
+  if (!pp) return;
+  g_srcW = (int)pp->BackBufferWidth;
+  g_srcH = (int)pp->BackBufferHeight;
+  g_windowed = pp->Windowed != FALSE;
+  if (!g_windowed) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      wxr::Log("canvas: the game is EXCLUSIVE FULLSCREEN (%dx%d) - the display "
+               "mode is the output; no window size to set",
+               g_srcW, g_srcH);
+    }
+  }
+  // Tell the intro skip what mode the game itself is in: the movie is 640x480
+  // and the menu 800x600, whatever the canvas happens to be.
+  wxr::IntroSkipNoteMode((unsigned)g_srcW, (unsigned)g_srcH);
+
+  // The device is NOT enlarged. The game and Dd7to9 keep the size they asked
+  // for, and our canvas lives in a swap chain of our own on the same window.
+  // Enlarging the device was measured to be useless (Dd7to9 presents only the
+  // game's rect) and it risked the game's startup for nothing.
+  if (g_canvasW > 0 && g_canvasH > 0) {
+    wxr::Log("canvas: %s - game device stays %dx%d, our chain is %dx%d", when,
+             g_srcW, g_srcH, g_canvasW, g_canvasH);
+  }
+}
+
+// The swap chain is larger than the window, so Present would scale the frame to
+// the client area. Match them instead: the device pixels are the window pixels.
+void ResizeGameWindow(HWND w) {
+  if (!w || g_canvasW <= 0 || g_canvasH <= 0) return;
+
+  // Borderless, exactly as the Halo CE reference does it (Game.cpp:171-181):
+  // the client area must be the swap chain, or Present scales into a smaller
+  // client and the runtime captures a smaller frame than we drew.
+  static bool logged = false;
+  const LONG oldStyle = GetWindowLongA(w, GWL_STYLE);
+  const LONG newStyle =
+      oldStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME);
+  if (newStyle != oldStyle) {
+    SetWindowLongA(w, GWL_STYLE, newStyle);
+    SetWindowPos(w, HWND_TOP, 0, 0, g_canvasW, g_canvasH,
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
+  } else {
+    SetWindowPos(w, NULL, 0, 0, g_canvasW, g_canvasH,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+
+  if (!logged) {
+    logged = true;
+    RECT c;
+    GetClientRect(w, &c);
+    wxr::Log("canvas: window client is now %ldx%ld (wanted %dx%d)",
+             c.right - c.left, c.bottom - c.top, g_canvasW, g_canvasH);
+  }
+}
+
 
 // ---------------------------------------------------------------- vtable
 
@@ -171,9 +404,282 @@ void OnDeviceReset(IDirect3DDevice9* dev, const char* when) {
 
 // ---------------------------------------------------------------- hooks
 
+// One frame of our presentation: outbound pose data, pointer, table, sync
+// pixel, then the real Present. Shared by the game's own Present and by the
+// idle pump so the two can never drift apart.
+// The game and Dd7to9 both resize the window on a mode change, after our Reset
+// hook has already put the canvas size back. Without this, the client returns to
+// 800x600 and Present scales our 1920x1080 frame down to it - the exact loss of
+// resolution the canvas exists to avoid. Checked twice a second, not per frame.
+void KeepWindowAtCanvasSize() {
+  if (g_canvasW <= 0 || g_canvasH <= 0) return;
+  // Fullscreen has no client rect to win: the display mode IS the output. The
+  // device says windowed=0 on every run, so on hardware this is the normal case
+  // and the resize would be pointless churn.
+  if (!g_windowed) return;
+  // Twice a second. Measured: Dd7to9 re-pins the window to the game's mode on
+  // every present, so NO rate wins this race - not 500 ms, not every frame. The
+  // correction stays because a wrapper build that does not fight would then
+  // just work, but nothing here depends on it winning.
+  static DWORD last = 0;
+  const DWORD now = GetTickCount();
+  if (now - last < 500) return;
+  last = now;
+
+  const HWND w = wxr::CursorHookGameWindow();
+  if (!w) return;
+  RECT c;
+  if (!GetClientRect(w, &c)) return;
+  if ((int)(c.right - c.left) == g_canvasW &&
+      (int)(c.bottom - c.top) == g_canvasH)
+    return;
+  ResizeGameWindow(w);
+}
+
+HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
+                     HWND wnd, const RGNDATA* dirty, bool fromGame) {
+  if (!self) return D3DERR_INVALIDCALL;
+
+
+  // What the device actually is, versus what we think it is. A canvas that did
+  // not take effect shows up here in one line instead of a puzzling screenshot.
+  static DWORD lastSizes = 0;
+  if (fromGame && wxr::Verbose() && (GetTickCount() - lastSizes) > 2000) {
+    lastSizes = GetTickCount();
+    IDirect3DSurface9* bb = NULL;
+    D3DSURFACE_DESC d;
+    ZeroMemory(&d, sizeof(d));
+    if (SUCCEEDED(self->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) &&
+        bb) {
+      bb->GetDesc(&d);
+      bb->Release();
+    }
+    RECT c = {0, 0, 0, 0};
+    const HWND gw = wxr::CursorHookGameWindow();
+    if (gw) GetClientRect(gw, &c);
+    wxr::Log("sizes: backbuffer=%ux%u client=%ldx%ld source=%dx%d", d.Width,
+             d.Height, c.right, c.bottom, g_srcW, g_srcH);
+  }
+
+  // Outbound every frame. 90 degrees is the projection this build draws; see
+  // CORRECTIONS.md C7 - send what you actually render with.
+  wxr::XrSendModes(90.0f, 90.0f);
+
+  // The ray, onto the table, to a pixel. Runs before the draw so the crosshair
+  // and the game cursor are one frame old at worst.
+  if (!g_passive && !g_nodraw) {
+    // Capture only what the game drew. On an idle present the backbuffer holds
+    // OUR last composite, so capturing there would feed the table back into the
+    // frame texture.
+    if (fromGame) wxr::CompositeCapture(self);
+    wxr::PointerUpdate();
+  }
+
+  // ------------------------------------------------------- our own swap chain
+  //
+  // The game''s own present only ever covers the game''s rectangle of the window,
+  // so with a canvas we draw the composite into OUR chain and present it after
+  // the game''s has gone out. Ours is on top, and it covers the whole client.
+  // Lazy: only once the startup mode changes are over. Creating or presenting
+  // an additional swap chain across the game's own Reset produced
+  // D3DERR_DEVICELOST (0x8876086c) and then a crash, measured - the same lesson
+  // as the idle pump: do not touch the device while the game is switching modes.
+  if (!g_chain && !g_chainFailed && g_canvasW > 0 && g_firstGamePresentMs &&
+      (GetTickCount() - g_firstGamePresentMs) > 10000) {
+    CreateCanvasChain(self, wxr::CursorHookGameWindow());
+  }
+
+  if (g_chain && g_chainBack && !g_passive && !g_nodraw) {
+    IDirect3DSurface9* oldRT = NULL;
+    self->GetRenderTarget(0, &oldRT);
+    self->SetRenderTarget(0, g_chainBack);
+
+    // NOTE: the non-chain path below draws too. Both must draw, or a run
+    // without a canvas silently renders nothing (measured - it was exactly this
+    // that made every MOD ON run report "our drawing: none").
+    wxr::CompositeDraw(self);
+
+    const wxr::XrState& stc = wxr::XrGetState();
+    int sync = stc.valid ? stc.frameId : 0;
+    if (sync < 0) sync = 0;
+    if (sync > 255) sync = 255;
+    D3DRECT sq = {0, 0, 10, 10};
+    self->Clear(1, &sq, D3DCLEAR_TARGET, D3DCOLOR_XRGB(sync, 0, 0), 1.0f, 0);
+
+    if (oldRT) {
+      self->SetRenderTarget(0, oldRT);
+      oldRT->Release();
+    }
+
+    // The game''s own chain first (Dd7to9 may wait on it), then ours on top.
+    if (g_realPresent) g_realPresent(self, NULL, NULL, wnd, dirty);
+    const HRESULT cp = g_chain->Present(NULL, NULL, NULL, NULL, 0);
+    static bool toldChain = false;
+    if (!toldChain) {
+      toldChain = true;
+      wxr::Log("canvas: presenting our %ux%u chain over the game's (hr=0x%08lx)",
+               g_chainW, g_chainH, (unsigned long)cp);
+    }
+    KeepWindowAtCanvasSize();  // AFTER the present: Dd7to9 resizes the
+                               // window during its own present, so doing it
+                               // before is immediately undone.
+    return cp;
+  }
+
+  // No canvas: draw into the game's own backbuffer, as before.
+  if (!g_passive && !g_nodraw) {
+    if (!wxr::CompositeDraw(self)) {
+      // One frame of the raw 2D game is exactly what a "flash back to 2D"
+      // looks like. If the draw failed the texture is stale or lost (a device
+      // reset through a path we did not see, e.g. ResetEx), so rebuild and try
+      // once before giving up - and say so, so a device log names it.
+      static long recoveries = 0;
+      ++recoveries;
+      if (recoveries <= 3 || (recoveries % 100) == 0) {
+        wxr::Log("composite: draw failed - rebuilding the frame texture (%ld)",
+                 recoveries);
+      }
+      wxr::CompositeRelease();
+      wxr::CompositeSetSource((UINT)g_srcW, (UINT)g_srcH);
+      if (wxr::CompositeCreate(self)) wxr::CompositeDraw(self);
+    }
+  }
+
+  // ---------------------------------------------------------------- sync pixel
+  //
+  // Stage 5. RGB(HMD_SYNC, 0, 0), 10x10, top-left, LAST, no filtering or
+  // blending, echoed exactly as received (Docs/general_wxr/CLAUDE.md; the
+  // runtime calibrates its own mapping, so never rescale or gamma-correct).
+  //
+  // Clear with a sub-rect is exact by construction: it writes the colour
+  // straight into the backbuffer, which is why it was used for the probe. The
+  // runtime samples BGRA at (0,0) and only acts on a frame whose red changed,
+  // so the id must vary with the packet, not with our frame counter.
+  const wxr::XrState& st = wxr::XrGetState();
+  int sync = st.valid ? st.frameId : 0;
+  if (sync < 0) sync = 0;
+  if (sync > 255) sync = 255;
+
+  D3DRECT sq = {0, 0, 10, 10};
+  self->Clear(1, &sq, D3DCLEAR_TARGET, D3DCOLOR_XRGB(sync, 0, 0), 1.0f, 0);
+
+  static long lastLogged = -1;
+  if (fromGame && sync != lastLogged) {
+    lastLogged = sync;
+    wxr::LogV("sync: id=%d (valid=%d)", sync, st.valid ? 1 : 0);
+  }
+
+  if (!g_realPresent) return D3DERR_INVALIDCALL;
+
+  // The wrapper presents with a destination rect sized to ITS idea of the
+  // output - 800x600 - so only that corner of our canvas would reach the
+  // window, and everything we drew outside it is thrown away. With a canvas we
+  // present the whole surface and let the client area receive all of it.
+  const RECT* psrc = src;
+  const RECT* pdst = dst;
+  if (g_canvasW > 0 && g_canvasH > 0) {
+    psrc = NULL;
+    pdst = NULL;
+  }
+  const HRESULT presentHr = g_realPresent(self, psrc, pdst, wnd, dirty);
+  KeepWindowAtCanvasSize();
+  return presentHr;
+}
+
+// 72 Hz: the refresh of a Quest 3 and a Pico 4 Ultra. The pump is the frame
+// clock at a menu (the game presents nothing there), so it should match the
+// panel rather than drift on Sleep(14). Deadlines, not a fixed sleep: under
+// Box64 a Sleep overshoots, and a late frame must not compound.
+// 1000/72 = 13.9 ms, which no integer Sleep can hit. Nine periods of 14 ms
+// and one of 13 average 13.9 exactly, so the pump is 72 Hz rather than 77.
+DWORD PumpPeriod() {
+  static int phase = 0;
+  return ((phase++ % 10) == 9) ? 13 : 14;
+}
+
+DWORD WINAPI IdlePresentThread(LPVOID) {
+  timeBeginPeriod(1);  // 1 ms timer resolution, or Sleep(1) is a lie
+  // ~70 Hz. The point is not frame rate; it is that the table follows the head
+  // while the game is doing nothing at all.
+  //
+  // NOT during startup. Measured: presenting while the game switches from the
+  // 800x600 device to the 640x480 movie loses the device (D3DERR_DEVICELOST)
+  // and, with the canvas override in place, the game never came back. The pump
+  // exists for MENUS, which are past the movies, so it waits 10 s after the
+  // first real frame - long after the intro skip has run.
+  DWORD next = GetTickCount();
+  for (;;) {
+    // Wait for the next deadline without spinning a core.
+    DWORD now = GetTickCount();
+    while ((LONG)(now - next) < 0) {
+      Sleep(1);
+      now = GetTickCount();
+    }
+    next += PumpPeriod();
+    if ((LONG)(GetTickCount() - next) > 100) next = GetTickCount();  // resync
+
+    if ((!g_freerun && g_canvasW <= 0) || !g_dev || g_passive || g_nodraw)
+      continue;
+    if (!g_firstGamePresentMs) continue;
+    if ((GetTickCount() - g_firstGamePresentMs) < 8000) continue;
+    if ((GetTickCount() - g_lastGamePresentMs) < 120) continue;
+
+    EnsurePresentLock();
+    EnterCriticalSection(&g_presentLock);
+    IDirect3DDevice9* dev = g_dev;
+    if (dev && (GetTickCount() - g_lastGamePresentMs) >= 120) {
+      // Deliberately does NOT touch g_lastGamePresentMs: that is what tells us
+      // the game is still quiet. Updating it here made the pump present once
+      // every 120 ms instead of every frame.
+      const HRESULT hr = PresentFrame(dev, NULL, NULL, NULL, NULL, false);
+      if (FAILED(hr)) {
+        // A lost device must not be hammered from a second thread. Back off and
+        // try again after the next game present, which proves the device came
+        // back; only a device that NEVER recovers turns the pump off. Stopping
+        // on the first failure was wrong: the device is routinely reset during
+        // the startup movies (measured on age2_x1), and the pump then stayed
+        // dead for the whole session - a frozen table again.
+        ++g_pumpFailures;
+        if (g_pumpFailures <= 3 || (g_pumpFailures % 100) == 0) {
+          wxr::Log("idle: Present failed hr=0x%08lx (try %d) - backing off",
+                   (unsigned long)hr, g_pumpFailures);
+        }
+        if (g_pumpFailures > 200) {
+          wxr::Log("idle: pump stopping after %d failures", g_pumpFailures);
+          g_freerun = false;
+        }
+        g_lastGamePresentMs = GetTickCount() - 380;  // ~500 ms back-off
+        LeaveCriticalSection(&g_presentLock);
+        continue;
+      }
+      g_pumpFailures = 0;
+      const long n = InterlockedIncrement(&g_idlePresents);
+      if (n == 1)
+        wxr::Log("idle: first present while the game was idle");
+      else if ((n % 60) == 0)
+        wxr::LogV("idle: %ld presents while the game was idle", n);
+    }
+    LeaveCriticalSection(&g_presentLock);
+  }
+  // Unreachable: the loop is the thread's whole life.
+}
+
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
                                          const RECT* src, const RECT* dst,
                                          HWND wnd, const RGNDATA* dirty) {
+  EnsurePresentLock();
+  EnterCriticalSection(&g_presentLock);
+
+  // Remember the device so the idle pump can present while the game is idle.
+  if (self && self != g_dev) {
+    if (g_dev) g_dev->Release();
+    g_dev = self;
+    g_dev->AddRef();
+  }
+  g_lastGamePresentMs = GetTickCount();
+  if (!g_firstGamePresentMs) g_firstGamePresentMs = g_lastGamePresentMs;
+  g_pumpFailures = 0;  // a game present proves the device is alive again
+
   const long n = InterlockedIncrement(&g_presents);
   if (n == 1) wxr::Log("Present: first frame - we are in the device");
 
@@ -208,65 +714,58 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
     }
   }
 
-  // Skip the startup movies: one ESC, ~2 s after the first frame. Cheap, and
-  // it is a no-op once it has fired.
+  // Skip the startup movies. Cheap, and a no-op once it has fired.
   wxr::IntroSkipTick();
 
-  // Outbound every frame. 90 degrees is the projection this build draws; see
-  // CORRECTIONS.md C7 - send what you actually render with.
-  wxr::XrSendModes(90.0f, 90.0f);
+  const HRESULT hr = PresentFrame(self, src, dst, wnd, dirty, true);
+  LeaveCriticalSection(&g_presentLock);
+  return hr;
+}
 
-  // The ray, onto the table, to a pixel. Runs before the draw so the
-  // crosshair and the game cursor are one frame old at worst.
-  if (!g_passive) {
-  wxr::PointerUpdate();
+HRESULT STDMETHODCALLTYPE Hooked_StretchRect(IDirect3DDevice9* self,
+                                                   IDirect3DSurface9* srcSurf,
+                                                   const RECT* srcRect,
+                                                   IDirect3DSurface9* dstSurf,
+                                                   const RECT* dstRect,
+                                                   D3DTEXTUREFILTERTYPE filter) {
+  if (!g_realStretch) return D3DERR_INVALIDCALL;
 
-  // Stage 6a: the frame is taken into our own texture and drawn back by us.
-  // Identical image on purpose - this proves the machinery, not the tabletop.
-  wxr::CompositeDraw(self);
-  }
-
-  // ---------------------------------------------------------------- sync pixel
-  //
-  // Stage 5. RGB(HMD_SYNC, 0, 0), 10x10, top-left, LAST, no filtering or
-  // blending, echoed exactly as received (Docs/general_wxr/CLAUDE.md; the
-  // runtime calibrates its own mapping, so never rescale or gamma-correct).
-  //
-  // Clear with a sub-rect is exact by construction: it writes the colour
-  // straight into the backbuffer, which is why it was used for the probe. The
-  // runtime samples BGRA at (0,0) and only acts on a frame whose red changed,
-  // so the id must vary with the packet, not with our frame counter.
-  if (self) {
-    const wxr::XrState& st = wxr::XrGetState();
-    int sync = st.valid ? st.frameId : 0;
-    if (sync < 0) sync = 0;
-    if (sync > 255) sync = 255;
-
-    D3DRECT sq = {0, 0, 10, 10};
-    self->Clear(1, &sq, D3DCLEAR_TARGET, D3DCOLOR_XRGB(sync, 0, 0), 1.0f, 0);
-
-    // The old magenta probe would sit inside the corner the runtime samples if
-    // it ever moved; it has done its job (Spike S3), so it is gone. Its
-    // aoe2wxr_noprobe.txt flag now does nothing and should not be relied on.
-    static long lastLogged = -1;
-    if (sync != lastLogged) {
-      lastLogged = sync;
-      wxr::LogV("sync: id=%d (valid=%d)", sync, st.valid ? 1 : 0);
+  // Our own capture goes through this same pointer; ignore it.
+  if (!g_inOurStretch && srcRect && dstRect) {
+    const long sw = srcRect->right - srcRect->left;
+    const long sh = srcRect->bottom - srcRect->top;
+    const long dw = dstRect->right - dstRect->left;
+    const long dh = dstRect->bottom - dstRect->top;
+    if ((sw != dw || sh != dh) && InterlockedCompareExchange(&g_wrapperScales, 1, -1) == -1) {
+      wxr::Log("wrapper: scales the game %ldx%ld -> %ldx%ld (dst at %ld,%ld) - "
+               "capture will take the whole canvas",
+               sw, sh, dw, dh, dstRect->left, dstRect->top);
+    }
+    if (g_stretchLogged < 6 && (sw != dw || sh != dh)) {
+      ++g_stretchLogged;
+      wxr::LogV("wrapper: StretchRect src=%ld,%ld-%ld,%ld dst=%ld,%ld-%ld,%ld",
+                srcRect->left, srcRect->top, srcRect->right, srcRect->bottom,
+                dstRect->left, dstRect->top, dstRect->right, dstRect->bottom);
     }
   }
 
-  if (!g_realPresent) return D3DERR_INVALIDCALL;
-  return g_realPresent(self, src, dst, wnd, dirty);
+  return g_realStretch(self, srcSurf, srcRect, dstSurf, dstRect, filter);
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Reset(IDirect3DDevice9* self,
                                        D3DPRESENT_PARAMETERS* pp) {
+  EnsurePresentLock();
+  EnterCriticalSection(&g_presentLock);  // never reset while the pump presents
+  ApplyCanvasSize(pp, "Reset");
   if (pp) {
     wxr::Log("Reset: %ux%u fmt=%d windowed=%d",
              pp->BackBufferWidth, pp->BackBufferHeight,
              (int)pp->BackBufferFormat, pp->Windowed ? 1 : 0);
   }
-  if (!g_realReset) return D3DERR_INVALIDCALL;
+  if (!g_realReset) {
+    LeaveCriticalSection(&g_presentLock);
+    return D3DERR_INVALIDCALL;
+  }
 
   OnDeviceLost();
   const HRESULT hr = g_realReset(self, pp);
@@ -275,9 +774,16 @@ HRESULT STDMETHODCALLTYPE Hooked_Reset(IDirect3DDevice9* self,
     // recreating it. Say so, because the next log line would otherwise be an
     // unexplained silence.
     wxr::Log("Reset FAILED hr=0x%08lx - device lost", (unsigned long)hr);
+    LeaveCriticalSection(&g_presentLock);
     return hr;
   }
+  // A mode change (movie 640x480 -> menu 800x600) is a Reset, and the game
+  // may have resized its window to the new mode. Put the canvas back, and tell
+  // the composite what the GAME's frame now measures.
+  ResizeGameWindow(wxr::CursorHookGameWindow());
+  wxr::CompositeSetSource((UINT)g_srcW, (UINT)g_srcH);
   OnDeviceReset(self, "after reset");
+  LeaveCriticalSection(&g_presentLock);
   return hr;
 }
 
@@ -286,6 +792,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
                                               DWORD flags,
                                               D3DPRESENT_PARAMETERS* pp,
                                               IDirect3DDevice9** out) {
+  ApplyCanvasSize(pp, "CreateDevice");
   if (pp) {
     wxr::Log("CreateDevice: %ux%u fmt=%d windowed=%d hwnd=%p devtype=%d",
              pp->BackBufferWidth, pp->BackBufferHeight,
@@ -316,14 +823,23 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
                              (void*)&Hooked_Present, (void**)&g_realPresent);
     const bool r = PatchSlot(*out, kIDirect3DDevice9_Reset,
                              (void*)&Hooked_Reset, (void**)&g_realReset);
-    wxr::Log("device hooks: Present=%d Reset=%d  probe=%d",
-             p ? 1 : 0, r ? 1 : 0, g_probe ? 1 : 0);
+    const bool s = PatchSlot(*out, kIDirect3DDevice9_StretchRect,
+                             (void*)&Hooked_StretchRect,
+                             (void**)&g_realStretch);
+    wxr::Log("device hooks: Present=%d Reset=%d StretchRect=%d  probe=%d",
+             p ? 1 : 0, r ? 1 : 0, s ? 1 : 0, g_probe ? 1 : 0);
     if (!p) wxr::Log("FATAL: could not hook Present - nothing will be drawn");
   } else {
     wxr::LogV("device hooks: already installed on this vtable");
   }
   LeaveCriticalSection(&PatchLock());
 
+  // The window must be the size of the swap chain, or Present scales the frame
+  // down into a smaller client area and the capture shrinks with it.
+  ResizeGameWindow(pp ? (pp->hDeviceWindow ? pp->hDeviceWindow : focus)
+                      : focus);
+
+  wxr::CompositeSetSource((UINT)g_srcW, (UINT)g_srcH);
   wxr::CompositeCreate(*out);
   LogBackbuffer(*out, "after CreateDevice");
   // The spoof point is a client coordinate of the window the game renders
@@ -436,12 +952,16 @@ void* RealProc(const char* name) {
 
 // Spike S3 insists a missing D3D9 device must fail loudly rather than
 // mysteriously, so say on line 2 what the wrapper situation actually is.
+
 void ReportWrapper() {
-  const char* inis[] = {"ddraw.ini", "cnc-ddraw.ini"};
+  // dxwrapper.ini is what DxWrapper actually reads - it was missing from this
+  // list, so the renderer check and the effective-settings line below both
+  // silently reported nothing.
+  const char* inis[] = {"dxwrapper.ini", "ddraw.ini", "cnc-ddraw.ini"};
   char found[MAX_PATH] = {0};
   char renderer[64] = {0};
 
-  for (int i = 0; i < 2; ++i) {
+  for (int i = 0; i < 3; ++i) {
     char path[MAX_PATH];
     _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", wxr::ModuleDir(),
                 inis[i]);
@@ -457,15 +977,49 @@ void ReportWrapper() {
               wxr::ModuleDir());
   const bool haveDdraw =
       GetFileAttributesA(ddraw) != INVALID_FILE_ATTRIBUTES;
+  // Dd7to9 ships as BOTH ddraw.dll and dxwrapper.dll. So a local ddraw.dll is
+  // either Dd7to9 (fine, and the desktop test install has exactly this) or a
+  // second wrapper (cnc-ddraw - harmful). The companion file is what tells them
+  // apart, and without this check every desktop log opened with a warning that
+  // was simply wrong.
+  char dxw[MAX_PATH];
+  _snprintf_s(dxw, sizeof(dxw), _TRUNCATE, "%s\\dxwrapper.dll",
+              wxr::ModuleDir());
+  const bool haveDxwrapper = GetFileAttributesA(dxw) != INVALID_FILE_ATTRIBUTES;
 
-  // The container supplies the DirectDraw -> D3D9 layer: Dd7to9 is WinlatorXR's
-  // default for pre-DX8 titles, and on the headset it IS what calls
-  // Direct3DCreate9. So a local ddraw.dll is not expected, and shipping one is
-  // actively harmful - two wrappers competing for DirectDrawCreate is what
-  // crashed age2_x1.exe in 130 ms. Report the facts, warn about nothing.
-  if (haveDdraw) {
-    wxr::Log("ddraw: local ddraw.dll PRESENT (%s) - remove it; the container's "
-             "Dd7to9 should be the only wrapper",
+  // Q1, 2026-11-30: whatever the container does, we cannot control it - so at
+  // least say exactly what THIS process sees. If the device log shows our ini
+  // with the right keys and the device is still exclusive fullscreen, the
+  // wrapper is ignoring its own file and the route is dead, which is worth
+  // knowing in one line instead of a session.
+  if (found[0]) {
+    char ini[MAX_PATH];
+    _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%s\\%s", wxr::ModuleDir(), found);
+    const int ovW = GetPrivateProfileIntA("Dd7to9", "DdrawOverrideWidth", 0, ini);
+    const int ovH =
+        GetPrivateProfileIntA("Dd7to9", "DdrawOverrideHeight", 0, ini);
+    const int cuW = GetPrivateProfileIntA("Dd7to9", "DdrawCustomWidth", 0, ini);
+    const int cuH =
+        GetPrivateProfileIntA("Dd7to9", "DdrawCustomHeight", 0, ini);
+    const int nat =
+        GetPrivateProfileIntA("Dd7to9", "DdrawUseNativeResolution", 0, ini);
+    const int fs =
+        GetPrivateProfileIntA("d3d9", "FullscreenWindowMode", 0, ini);
+    const int cdW =
+        GetPrivateProfileIntA("d3d9", "CustomDisplayWidth", 0, ini);
+    const int cdH =
+        GetPrivateProfileIntA("d3d9", "CustomDisplayHeight", 0, ini);
+    wxr::Log("ddraw: ini '%s' we read: Override=%dx%d Custom=%dx%d "
+             "UseNative=%d | FullscreenWindowMode=%d CustomDisplay=%dx%d",
+             found, ovW, ovH, cuW, cuH, nat, fs, cdW, cdH);
+  }
+
+  if (haveDdraw && haveDxwrapper) {
+    wxr::Log("ddraw: local ddraw.dll is Dd7to9 (dxwrapper.dll beside it) - the "
+             "wrapper we expect");
+  } else if (haveDdraw) {
+    wxr::Log("ddraw: local ddraw.dll PRESENT (%s) - NOT Dd7to9 (no "
+             "dxwrapper.dll); remove it so only one wrapper exists",
              renderer[0] ? renderer : "renderer unset");
   } else {
     wxr::Log("ddraw: no local wrapper - expecting the container's Dd7to9");
@@ -477,9 +1031,100 @@ void ReadFlags() {
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_noprobe.txt",
               wxr::ModuleDir());
   if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) g_probe = false;
+
+  // Idle pump: keep presenting when the game stops (the menu case). Opt-in
+  // until it has been proven on a headset. The thread is started from DllMain
+  // once the mode is known - passive and nodraw must never run it.
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_freerun.txt",
+              wxr::ModuleDir());
+  g_freerun = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+
+  // Canvas: "1400x1400" in aoe2wxr_canvas.txt. The device is that size; the
+  // game stays at its own mode and its frame is captured from the top-left.
+  // OFF unless a marker asks for it.
+  //
+  // Measured 2026-11-30 with a decisive test: a whole-canvas clear shows up on
+  // screen as an exact 800x600 rectangle. Dd7to9 owns the window's presentation
+  // and crops anything drawn beyond the game's own mode, so a bigger backbuffer
+  // cannot reach the display through the game's swap chain. See CORRECTIONS C17.
+  // The setting stays because the mechanism is right; the OUTPUT does not exist
+  // until we present through a swap chain of our own.
+  g_canvasW = 0;
+  g_canvasH = 0;
+  const char* source = "off (no aoe2wxr_canvas.txt)";
+
+  // Optional override: "WxH", or "off" to hand the device back to the game.
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_canvas.txt",
+              wxr::ModuleDir());
+  HANDLE hc = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (hc != INVALID_HANDLE_VALUE) {
+    char buf[64] = {0};
+    DWORD got = 0;
+    ReadFile(hc, buf, sizeof(buf) - 1, &got, NULL);
+    CloseHandle(hc);
+    int w = 0, h = 0;
+    if (_strnicmp(buf, "off", 3) == 0) {
+      g_canvasW = g_canvasH = 0;
+      source = "off (aoe2wxr_canvas.txt)";
+    } else if (_strnicmp(buf, "display", 7) == 0) {
+      g_canvasW = GetSystemMetrics(SM_CXSCREEN);
+      g_canvasH = GetSystemMetrics(SM_CYSCREEN);
+      source = "display (aoe2wxr_canvas.txt)";
+    } else if (sscanf_s(buf, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 240 &&
+               w <= 4096 && h <= 4096) {
+      g_canvasW = w;
+      g_canvasH = h;
+      source = "aoe2wxr_canvas.txt";
+    } else {
+      wxr::Log("canvas: aoe2wxr_canvas.txt is not WxH or off - ignored (\"%s\")",
+               buf);
+    }
+  }
+
+  if (g_canvasW > 0 && g_canvasH > 0) {
+    wxr::Log("canvas: %dx%d (%s) - the game keeps its own mode and its frame is "
+             "captured from the top-left",
+             g_canvasW, g_canvasH, source);
+  } else {
+    wxr::Log("canvas: off - the device is the game's own size");
+  }
+}
+
+// Debug marker aoe2wxr_keytest.txt: pulse H every 3 s, ten times, and log each.
+//
+// This exists to answer one question with evidence: does the game READ the key
+// array we write? At verbose the hook prints `keyboard-state: held 48` when the
+// game polls while our pulse is live, and that is the channel every hotkey will
+// use. It is also safe: H is "go to Town Center", the same key the right stick
+// click sends, and it does nothing at a menu.
+DWORD WINAPI KeyTestThread(LPVOID) {
+  for (int i = 0; i < 10; ++i) {
+    Sleep(3000);
+    wxr::KeyPulse('H', 12);
+    wxr::KeyTap('H');
+  }
+  wxr::Log("keytest: done (10 pulses and 10 posted keys, H)");
+  return 0;
 }
 
 }  // namespace
+
+// C entry points for the composite TU. Defined OUTSIDE the anonymous namespace
+// so they have external linkage.
+extern "C" void AeSetOurStretch(int on) { g_inOurStretch = (on != 0); }
+
+// Menus stop presenting; a match presents continuously. The pointer uses this
+// to choose between a posted message (menus answer those) and InputAPI (proven
+// in a match).
+extern "C" int AeGameIdle() {
+  if (!g_lastGamePresentMs) return 1;
+  return (GetTickCount() - g_lastGamePresentMs) > 250;
+}
+
+extern "C" int AeWrapperScales() {
+  return InterlockedCompareExchange(&g_wrapperScales, -1, -1);
+}
 
 // ---------------------------------------------------------------- exports
 
@@ -616,8 +1261,53 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
                  "still active");
       } else {
         wxr::CursorHookInstall();
-        wxr::IntroSkipInit();
         wxr::MsgHookInstall();
+      }
+
+      // Both of these are independent of the input hooks, and both are needed
+      // for the game to reach a menu at all: the licence dialog (before any
+      // device exists) and the startup movies (no completed frames while they
+      // play). Gating them behind the hook branch is what made "MOD OFF" runs
+      // stall at "waiting for Direct3DCreate9".
+      wxr::IntroSkipInit(g_passive);
+
+      // The idle pump needs the device and our draw, so it exists only where
+      // both do.
+      // A canvas is useless without the pump: the menu stops presenting, so
+      // nothing would ever trigger the lazy creation or keep the table alive.
+      if ((g_freerun || g_canvasW > 0) && !g_passive && !g_nodraw) {
+        EnsurePresentLock();
+        HANDLE pump = CreateThread(NULL, 0, IdlePresentThread, NULL, 0, NULL);
+        if (pump) CloseHandle(pump);
+        wxr::Log("idle pump ON (%s) - presenting when the game goes quiet",
+                 g_freerun ? "aoe2wxr_freerun.txt"
+                           : "canvas implies the pump");
+      } else if (g_freerun) {
+        wxr::Log("idle pump requested but off in this mode (passive/nodraw)");
+      }
+
+      // Canvas probe: does the VR renderer show OUR window? One marker, one
+      // magenta window, one glance in the headset. See probe_window.cpp.
+      if (!g_passive) {
+        char pb[MAX_PATH];
+        _snprintf_s(pb, sizeof(pb), _TRUNCATE, "%s\\aoe2wxr_probe.txt",
+                    wxr::ModuleDir());
+        if (GetFileAttributesA(pb) != INVALID_FILE_ATTRIBUTES) {
+          wxr::Log("probe: aoe2wxr_probe.txt found - creating our own window");
+          wxr::ProbeWindowStart();
+        }
+      }
+
+      // Keyboard delivery probe: a marker file, ten pulses of H, logged.
+      {
+        char kt[MAX_PATH];
+        _snprintf_s(kt, sizeof(kt), _TRUNCATE, "%s\\aoe2wxr_keytest.txt",
+                    wxr::ModuleDir());
+        if (GetFileAttributesA(kt) != INVALID_FILE_ATTRIBUTES) {
+          wxr::Log("keytest: marker found - pulsing H every 3 s (ten times)");
+          HANDLE t = CreateThread(NULL, 0, KeyTestThread, NULL, 0, NULL);
+          if (t) CloseHandle(t);
+        }
       }
       wxr::Log("waiting for Direct3DCreate9");
       break;

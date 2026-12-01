@@ -9,6 +9,9 @@
 #include "../input/pointer.h"
 #include "table.h"
 
+// Defined in d3d9_proxy.cpp: tells the StretchRect hook to ignore our own copy.
+extern "C" void AeSetOurStretch(int on);
+
 namespace wxr {
 namespace {
 
@@ -16,6 +19,20 @@ IDirect3DTexture9* g_tex = NULL;
 IDirect3DSurface9* g_texSurf = NULL;
 UINT g_w = 0;
 UINT g_h = 0;
+
+// The size of the GAME's frame inside the backbuffer. Normally the backbuffer
+// is the game's size, so these match. When our canvas override is active the
+// backbuffer is larger and the wrapper either scales the game to fill it or
+// blits it 1:1 at the top-left - observed at runtime, never assumed.
+UINT g_srcW = 0;
+UINT g_srcH = 0;
+INT g_wrapperScales = -1;  // set by the StretchRect hook; -1 until observed
+
+// The canvas: the real size of the backbuffer we draw into. With a canvas
+// override it is bigger than the game's frame, and the fullscreen fallback
+// must fill IT, not the texture.
+UINT g_bbW = 0;
+UINT g_bbH = 0;
 
 // Position + rhw + one texture stage. Screen-space, so no matrices and no
 // viewport maths: the vertices ARE the pixels.
@@ -55,6 +72,22 @@ void ReleaseTex() {
 
 void CompositeRelease() { ReleaseTex(); }
 
+void CompositeSetSource(UINT w, UINT h) {
+  g_srcW = w;
+  g_srcH = h;
+  Log("composite: source size set to %ux%u", w, h);
+}
+
+// Whether the wrapper stretched the game into the backbuffer. Learned from the
+// device, not from a config file.
+void CompositeSetWrapperScales(int scales) {
+  if (g_wrapperScales == scales) return;
+  g_wrapperScales = scales;
+  if (scales != 0) {
+    Log("composite: capture whole canvas (wrapper scales the frame)");
+  }
+}
+
 bool CompositeCreate(IDirect3DDevice9* dev) {
   if (!dev) return false;
 
@@ -74,16 +107,40 @@ bool CompositeCreate(IDirect3DDevice9* dev) {
     return false;
   }
 
-  if (g_tex && g_w == d.Width && g_h == d.Height) return true;  // still valid
+  // The texture is the GAME's frame, not the whole canvas.
+  //
+  // Measured: with a canvas override and the launcher's ini, Dd7to9 blits the
+  // game 1:1 at the top-left of the bigger backbuffer; the canvas's remaining
+  // area keeps whatever we drew last. So we capture exactly the game's rect and
+  // scale it ourselves - to fill the canvas (no head pose) or to cover the table
+  // (with one).
+  //
+  // CustomDisplayWidth/Height in dxwrapper.ini changes that to a stretch; the
+  // launcher no longer writes it, and the log says which ini was read.
+  // Whole canvas ONLY if we have seen the wrapper scale the frame into it.
+  // Measured 2026-11-30: it does not - it blits 1:1 at the top-left and leaves
+  // the rest of our canvas alone - so the frame is the game's rect and any
+  // enlarging is ours to do.
+  const bool wholeCanvas = (g_wrapperScales == 1);
+  UINT tw = (wholeCanvas || !g_srcW) ? d.Width : g_srcW;
+  UINT th = (wholeCanvas || !g_srcH) ? d.Height : g_srcH;
+  if (tw > d.Width) tw = d.Width;
+  if (th > d.Height) th = d.Height;
+  g_bbW = d.Width;
+  g_bbH = d.Height;
+  LogV("composite: texture %ux%u from a %ux%u backbuffer (source %ux%u)", tw, th,
+       d.Width, d.Height, g_srcW, g_srcH);
+
+  if (g_tex && g_w == tw && g_h == th) return true;  // still valid
   ReleaseTex();
 
   // Render-target usage and DEFAULT pool: it must be a valid StretchRect
   // destination, and it must be recreated on reset rather than managed.
-  HRESULT hr2 = dev->CreateTexture(d.Width, d.Height, 1,
+  HRESULT hr2 = dev->CreateTexture(tw, th, 1,
                                    D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8,
                                    D3DPOOL_DEFAULT, &g_tex, NULL);
   if (FAILED(hr2) || !g_tex) {
-    Log("composite: CreateTexture %ux%u failed hr=0x%08lx", d.Width, d.Height,
+    Log("composite: CreateTexture %ux%u failed hr=0x%08lx", tw, th,
         (unsigned long)hr2);
     g_tex = NULL;
     return false;
@@ -95,16 +152,23 @@ bool CompositeCreate(IDirect3DDevice9* dev) {
     return false;
   }
 
-  g_w = d.Width;
-  g_h = d.Height;
-  PointerSetFrameSize(g_w, g_h);
+  g_w = tw;
+  g_h = th;
+  // The pointer thinks in the GAME's coordinates, not the canvas: the game's
+  // own cursor moves in its 800x600 / 1280x1024 space, whatever we present.
+  PointerSetFrameSize(g_srcW ? g_srcW : g_w, g_srcH ? g_srcH : g_h);
   Log("composite: frame texture %ux%u fmt=%d ready", g_w, g_h,
       (int)D3DFMT_X8R8G8B8);
   return true;
 }
 
-bool CompositeDraw(IDirect3DDevice9* dev) {
-  if (!dev || !g_tex || !g_texSurf) return false;
+// Take the game's finished frame off the backbuffer. MUST be called only on a
+// frame the GAME has just drawn: the idle pump presents without the game
+// drawing anything, and capturing there would copy our own previous output -
+// the table - into the frame texture, and then draw it again. Nested tables,
+// one per idle frame.
+bool CompositeCapture(IDirect3DDevice9* dev) {
+  if (!dev || !g_texSurf) return false;
 
   IDirect3DSurface9* bb = NULL;
   if (FAILED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
@@ -112,7 +176,14 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
 
   // Copy, not lock: the frame may live in VRAM and a lock would stall the
   // pipeline (BUG_FIXES #10 is the same mistake in the inherited code).
-  const HRESULT cp = dev->StretchRect(bb, NULL, g_texSurf, NULL, D3DTEXF_NONE);
+  //
+  // The wrapper either scaled the frame into the whole canvas or left it 1:1
+  // at the top-left; capture the rect that matches what we observed.
+  RECT src = {0, 0, (LONG)g_w, (LONG)g_h};
+  const RECT* srcp = (g_wrapperScales == 1 && g_srcW) ? NULL : &src;
+  AeSetOurStretch(1);
+  const HRESULT cp = dev->StretchRect(bb, srcp, g_texSurf, NULL, D3DTEXF_NONE);
+  AeSetOurStretch(0);
   bb->Release();
   if (FAILED(cp)) {
     static bool warned = false;
@@ -123,6 +194,11 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     }
     return false;
   }
+  return true;
+}
+
+bool CompositeDraw(IDirect3DDevice9* dev) {
+  if (!dev || !g_tex || !g_texSurf) return false;
 
   // Save EVERYTHING we are about to touch, and put it back afterwards: the
   // game's next frame is drawn into this same device.
@@ -131,7 +207,7 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
   // frame loop starved badly enough that the intro never advanced in active
   // mode while passive reached the menu in 9 s. So it is OPT-IN now:
   // aoe2wxr_stateblock.txt restores the conservative behaviour.
-  static bool useStateBlock = -1;
+  static int useStateBlock = -1;
   if (useStateBlock < 0) {
     char f[MAX_PATH];
     _snprintf_s(f, sizeof(f), _TRUNCATE, "%s\\aoe2wxr_stateblock.txt",
@@ -142,6 +218,55 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
 
   IDirect3DStateBlock9* sb = NULL;
   if (useStateBlock) dev->CreateStateBlock(D3DSBT_ALL, &sb);
+
+  // THE VIEWPORT IS NOT OURS. The game (through Dd7to9) leaves it at its own
+  // mode - 800x600 - and D3D9 clips every primitive to it. Our canvas is
+  // bigger, so without this our quad is silently cut down to the game's size
+  // and the rest of the canvas stays black. This cost an hour of confusing
+  // screenshots: the "game drawn in the corner" was OUR CLIPPING, not the
+  // wrapper's blit.
+  D3DVIEWPORT9 savedVp;
+  ZeroMemory(&savedVp, sizeof(savedVp));
+  const bool haveVp = SUCCEEDED(dev->GetViewport(&savedVp));
+
+  // The scissor test is the other clipper, and Dd7to9 may leave one set for its
+  // own blit. Viewport and scissor are both saved and restored here.
+  const DWORD savedScissor = [&] {
+    DWORD v = FALSE;
+    dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &v);
+    return v;
+  }();
+  dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+  D3DVIEWPORT9 vp;
+  ZeroMemory(&vp, sizeof(vp));
+  vp.Width = g_bbW ? g_bbW : g_w;
+  vp.Height = g_bbH ? g_bbH : g_h;
+  vp.MaxZ = 1.0f;
+  dev->SetViewport(&vp);
+
+  static bool loggedDraw = false;
+  if (!loggedDraw) {
+    loggedDraw = true;
+    D3DVIEWPORT9 got;
+    ZeroMemory(&got, sizeof(got));
+    dev->GetViewport(&got);
+    Log("composite: draw viewport %ux%u at (%u,%u); canvas %ux%u texture %ux%u",
+        got.Width, got.Height, got.X, got.Y, g_bbW, g_bbH, g_w, g_h);
+  }
+
+  // Diagnostic: fill the canvas with red and draw nothing, to prove what
+  // actually reaches the window. aoe2wxr_redtest.txt.
+  {
+    char flag[MAX_PATH];
+    _snprintf_s(flag, sizeof(flag), _TRUNCATE, "%s\\aoe2wxr_redtest.txt",
+                wxr::ModuleDir());
+    if (GetFileAttributesA(flag) != INVALID_FILE_ATTRIBUTES) {
+      dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(255, 0, 0), 1.0f, 0);
+      static bool told = false;
+      if (!told) { told = true; Log("redtest: cleared the whole canvas red"); }
+      return true;
+    }
+  }
 
   dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
 
@@ -181,8 +306,10 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
       GetFileAttributesA("aoe2wxr_fullscreen.txt") != INVALID_FILE_ATTRIBUTES;
 
   if (!st.valid || forceFullscreen) {
-    const float w = (float)g_w;
-    const float h = (float)g_h;
+    // Fill the CANVAS (the backbuffer), not the texture: with a canvas override
+    // the game's frame is smaller than the surface we present.
+    const float w = (float)(g_bbW ? g_bbW : g_w);
+    const float h = (float)(g_bbH ? g_bbH : g_h);
     const Vtx v[4] = {
         {-0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f},
         {w - 0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 0.0f},
@@ -191,6 +318,12 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     };
     dev->SetFVF(kFvf);
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vtx));
+
+    static bool loggedFull = false;
+    if (!loggedFull) {
+      loggedFull = true;
+      Log("composite: fullscreen up - no head pose (or forced), frame shown flat");
+    }
   } else {
     // ------------------------------------------------------------- the table
     //
@@ -226,6 +359,67 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     right[2] = -right[2];
     up[2] = -up[2];
     fwd[2] = -fwd[2];
+
+    // ------------------------------------------------------------- roll sign
+    //
+    // aoe2wxr_roll.txt: "1" (default) uses the head's own up vector, "-1"
+    // mirrors the roll about the view axis.
+    //
+    // The runtime does NOT roll the presented image - which is why the Halo and
+    // XOPS ports compute SpriteRoll = -rollSign * HeadRoll() and rotate their
+    // game sprite by it. We get the same effect through the camera basis, so
+    // the only question is the direction, and that can differ per device. This
+    // makes it a file flip rather than a rebuild.
+    //
+    // Mirroring is exact: the roll is the rotation of `up` about `fwd` away
+    // from the world-up plane (u0, fwd), so negating it is the reflection of
+    // `up` across that plane. `right` is derived from `up x fwd` below, so only
+    // `up` needs touching.
+    static int rollSign = 1;
+    static bool rollSignRead = false;
+    if (!rollSignRead) {
+      rollSignRead = true;
+      char rp[MAX_PATH];
+      _snprintf_s(rp, sizeof(rp), _TRUNCATE, "%s\\aoe2wxr_roll.txt",
+                  wxr::ModuleDir());
+      HANDLE h = CreateFileA(rp, GENERIC_READ, FILE_SHARE_READ, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (h != INVALID_HANDLE_VALUE) {
+        char b[32] = {0};
+        DWORD n = 0;
+        ReadFile(h, b, sizeof(b) - 1, &n, NULL);
+        CloseHandle(h);
+        rollSign = (b[0] == '-') ? -1 : 1;
+      }
+      Log("camera: roll sign %+d (aoe2wxr_roll.txt %s)", rollSign,
+          rollSign < 0 ? "present" : "absent");
+    }
+    if (rollSign < 0) {
+      float u0[3] = {0.0f, 1.0f, 0.0f};  // world up, minus its fwd component
+      const float d0 = u0[0] * fwd[0] + u0[1] * fwd[1] + u0[2] * fwd[2];
+      u0[0] -= fwd[0] * d0;
+      u0[1] -= fwd[1] * d0;
+      u0[2] -= fwd[2] * d0;
+      const float l0 = sqrtf(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+      if (l0 > 1e-6f) {
+        u0[0] /= l0;
+        u0[1] /= l0;
+        u0[2] /= l0;
+        float nx = u0[1] * fwd[2] - u0[2] * fwd[1];
+        float ny = u0[2] * fwd[0] - u0[0] * fwd[2];
+        float nz = u0[0] * fwd[1] - u0[1] * fwd[0];
+        const float ln = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (ln > 1e-6f) {
+          nx /= ln;
+          ny /= ln;
+          nz /= ln;
+          const float dp = up[0] * nx + up[1] * ny + up[2] * nz;
+          up[0] -= 2.0f * dp * nx;
+          up[1] -= 2.0f * dp * ny;
+          up[2] -= 2.0f * dp * nz;
+        }
+      }
+    }
 
     const float eye[3] = {p[0], p[1] + t.eyeHeight, -p[2]};
 
@@ -373,15 +567,52 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     // does not change, the pose is not arriving. Once a second, verbose only.
     static DWORD lastCam = 0;
     const DWORD nowMs = GetTickCount();
-    if (Verbose() && (nowMs - lastCam) > 1000) {
+    // 1 s at verbose, 5 s otherwise: the device run needs the roll number
+    // without anyone remembering to create the verbose marker first.
+    const DWORD camEvery = Verbose() ? 1000 : 5000;
+    if ((nowMs - lastCam) > camEvery) {
       lastCam = nowMs;
+
+      // Head roll, measured the way the Halo/XOPS ports do it: the angle
+      // between the head's up vector and world up, projected perpendicular to
+      // the forward axis. This is the number that has to reach the presented
+      // image, because the runtime does not roll it (XOPS applies
+      // -rollSign * HeadRoll as a 2D rotation of the game's render target).
+      // Logged in degrees with its sign so one device run settles both.
+      const float fw[3] = {zx, zy, zz};
+      float upH[3];
+      rot(0, 1, 0, upH);
+      float u0[3];
+      const float d = fw[1];  // dot(forward, world up)
+      u0[0] = -fw[0] * d;
+      u0[1] = 1.0f - fw[1] * d;
+      u0[2] = -fw[2] * d;
+      float rollDeg = 0.0f;
+      float n0 = sqrtf(u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]);
+      float n1 = sqrtf(upH[0] * upH[0] + upH[1] * upH[1] + upH[2] * upH[2]);
+      if (n0 > 0.001f && n1 > 0.001f) {
+        u0[0] /= n0; u0[1] /= n0; u0[2] /= n0;
+        upH[0] /= n1; upH[1] /= n1; upH[2] /= n1;
+        const float rux = upH[1] * fw[2] - upH[2] * fw[1];
+        const float ruy = upH[2] * fw[0] - upH[0] * fw[2];
+        const float ruz = upH[0] * fw[1] - upH[1] * fw[0];
+        const float r0x = u0[1] * fw[2] - u0[2] * fw[1];
+        const float r0y = u0[2] * fw[0] - u0[0] * fw[2];
+        const float r0z = u0[0] * fw[1] - u0[1] * fw[0];
+        const float y = rux * u0[0] + ruy * u0[1] + ruz * u0[2];
+        const float x = rux * r0x + ruy * r0y + ruz * r0z;
+        rollDeg = atan2f(y, x) * 57.29578f;
+      }
+
       Log("camera: q=(%.3f,%.3f,%.3f,%.3f) fwd=(%.3f,%.3f,%.3f) "
-          "eye=(%.2f,%.2f,%.2f)",
-          q[0], q[1], q[2], q[3], zx, zy, zz, eye[0], eye[1], eye[2]);
+          "eye=(%.2f,%.2f,%.2f) roll=%+.1f deg",
+          q[0], q[1], q[2], q[3], zx, zy, zz, eye[0], eye[1], eye[2], rollDeg);
     }
   }
 
   dev->SetTexture(0, NULL);
+  dev->SetRenderState(D3DRS_SCISSORTESTENABLE, savedScissor);
+  if (haveVp) dev->SetViewport(&savedVp);
   if (sb) {
     sb->Apply();
     sb->Release();

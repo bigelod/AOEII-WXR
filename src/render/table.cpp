@@ -10,7 +10,10 @@
 namespace wxr {
 namespace {
 
-TableGeom g_table = {1.60f, 0.75f, 1.60f, 1.20f, 0.35f, 90.0f};
+// Eye height 1.50 m: the owner's decision (QC 2026-11-30). It was 1.60 while the
+// table was being placed; 1.50 is the shipping default and what the launcher
+// writes into aoe2wxr_table.txt.
+TableGeom g_table = {1.50f, 0.75f, 1.60f, 1.20f, 0.35f, 90.0f};
 bool g_loaded = false;
 FILETIME g_stamp = {0, 0};
 

@@ -501,6 +501,33 @@ gate existed because `PC_INPUT.md` warns about `SendInput`, and the measurement
 shows `SetCursorPos` is a different case in VR mode. It now warps unconditionally
 and logs the fact once.
 
+### Key delivery: the hook is half-built (state at end of session)
+
+`Hooked_GetKeyboardState` now:
+
+- **overlays keys we hold** onto the array *after* the real call, so ours wins;
+- **returns TRUE even when the real call fails** — decisive on WinlatorXR, where the
+  game window is often not foreground and the real call returns an empty array.
+
+`KeyPulse(vk, polls)` exists and logs, but it is defined **inside `msg_hook.cpp`'s
+anonymous namespace**, so `intro_skip.cpp` cannot link to it. Attempting to call it
+produced `unresolved external symbol wxr::KeyPulse` and the DLL would not link; the
+call was reverted to keep the build valid.
+
+**Next, in order:**
+
+1. Move `KeyPulse` out of the anonymous namespace (keep the pulse table inside, add a
+   thin exported wrapper), rebuild, and confirm it links.
+2. Wire the intro skip to `KeyPulse(VK_RETURN, 4)` instead of the InputAPI `K,36`.
+3. **Test on the PC first**, where iteration is seconds: pulse `VK_F10` and see whether
+   the game menu opens. If F10 works there, the same code works on device, because the
+   hook is ours and does not depend on the container's input path.
+
+**Why this is the right route at all:** InputAPI keyboard does not reach this game —
+measured with `K,9` (ESC) and `K,36` (Enter) — while the runtime's *own* keys do, and
+InputAPI **mouse** works. So keys must be delivered through the API the game reads, not
+through the runtime's injection.
+
 ### Table transform: defaults from the launcher, adjusted in a 3D menu
 
 Owner, 2026-11-29. The table is no longer a fixed geometry — it becomes a
@@ -822,3 +849,289 @@ Not yet built: the tabletop proper (Stage 6b), the pointer (Stage 7), the HUD
 Known unknowns, in order of what blocks what: the device input path (Stage 7
 only), the base game's DirectDraw failure (parked), and whether the read channel
 can be found at all.
+
+---
+
+## 2026-11-30 (night) - the intro is a message problem, and the self test turns green on the desktop
+
+**Context.** Owner reported three things: Conquerors still crashed, the base
+game's table was stuck, and "Enter from the runtime skips the intro better than
+clicks". Then went to bed and gave the session until 06:00.
+
+### The intro: measured, not guessed
+
+Added lines to the log that answer "who is even listening":
+
+- the movie is a **separate window** (`AVIWnd32`, 320x240) owned by the
+  Video-for-Windows player, not the game's 640x480 window;
+- during the movie the game calls **`GetKeyboardState` zero times**, while that
+  window pumps `GetMessageA` continuously;
+- a `KeyPulse` (keyboard array) does nothing; a **posted `WM_KEYDOWN`
+  `VK_RETURN`** plus a click clears the intro.
+
+So `intro_skip.cpp` was rewritten: **post messages**, on its own thread, and
+**stop driving anything from `Present`** while the movie plays (there are no
+frames then). Both titles clear in **2 posted messages, 0 clicks**, in every
+mode including passive.
+
+The InputAPI click is now only a fallback, and only after 6 s, and never in
+passive.
+
+Why the earlier InputAPI keys failed is now explained rather than guessed: keys
+sent through InputAPI are not delivered to this game at all. Mouse is.
+Keyboard has to be written into the state array (hotkeys) or posted as a message
+(the movie).
+
+### Two dead locks removed
+
+- The **EULA dismisser** and the **skip** were both started inside the input-hook
+  branch, so `nohooks` and `passive` runs stalled at `waiting for
+  Direct3DCreate9` behind an un-dismissed licence dialog. Both now start
+  unconditionally in `DllMain`, and `IntroSkipInit(bool passive)` keeps the
+  InputAPI client out of passive.
+- `static bool useStateBlock = -1` forced the per-frame `D3DSBT_ALL` snapshot
+  **on** in every build - the very cost that starves the intro under Box64.
+  `int`, not `bool`.
+
+### The self test (`aoe2wxr_selftest.exe`)
+
+Runs both titles in four configurations - **MOD ON**, **+ nohooks**,
+**+ nodraw**, **MOD OFF (passive)** - up to 120 s each (exits early if the game
+is closed), preserves each run's raw log as
+`selftest_<title>_<mode>_<timestamp>.txt`, and writes
+`selftest_summary.txt`.
+
+Bugs found in the harness itself, all fixed:
+
+| Bug | Effect |
+|---|---|
+| markers written to the install root, not the exe's own folder | `nohooks` on `age2_x1` silently ran **active**; `MOD OFF` found no log at all |
+| "hooks installed" counted the D3D9 `CreateDevice hook=1` line | passive looked like it had hooks; it always will, because we are d3d9.dll |
+| `our drawing` keyed on `composite:` | matched texture creation, so passive looked like it drew |
+| field counter in the A+X listener skipped 29 tokens instead of 30 | the chord never parsed |
+| no way to run it unattended | `aoe2wxr_selftest.exe <seconds> auto` |
+
+Desktop result, final build: **8 of 8 configurations pass**, and the intro
+clears in all eight. That is the baseline the device run can now be compared
+against.
+
+### Other small decisions
+
+- `ddraw: local ddraw.dll PRESENT` warned on every desktop launch even though
+  that file **is** Dd7to9. It now checks for `dxwrapper.dll` beside it and only
+  warns when the companion is missing.
+- Right stick click -> `H` now goes through `KeyPulse`, not InputAPI (which
+  does not deliver keys to this game).
+
+**Built.** `build\out\d3d9.dll`, sha256
+`8A8B57D29C07B31FF95D12FB748BA60D9CB0D9BAA86646658D378C5F5651DF76`;
+self test `aoe2wxr_selftest.exe` rebuilt and copied to `Release\Deployables`.
+
+**Still unproven.** Everything device-side: whether the container's Wine creates
+`AVIWnd32` (the 640x480 fallback covers it, time-bounded), whether
+`windowed=1` holds there, whether `age2_x1` survives active mode, and whether
+the head-pose yaw bug is in the pose or in the camera maths.
+### The "stuck table" is the game not presenting, and a pose test proves the camera maths
+
+Measured on the desktop with a synthetic pose injected on UDP 7872:
+
+- After the menu settles, the game stops calling `Present` **completely** - no
+  presents on mouse movement, none on hover. Our table, pointer and sync pixel
+  all live inside `Present`, so the menu is a frozen photograph. That is the
+  owner's "stuck table", and it is a 1999 DirectDraw menu behaving normally.
+- Everything we draw is therefore driven by a clock of our own when the game is
+  silent: `aoe2wxr_freerun.txt` starts a ~70 Hz pump that presents only when the
+  game has not presented for 120 ms, under a critical section shared with
+  `Hooked_Present` and `Hooked_Reset`. Measured: 60 idle presents per 0.92 s,
+  and the game's own 180 intro presents still happen normally.
+- With the pump on, `camera:` heartbeats continue once a second at the menu, and
+  a yaw quaternion changes `fwd` from `(0,0,1)` to `(-1,0,0)` - so the camera
+  maths is right, and the device's "head yaw does nothing" is either "the pose
+  is not arriving" or "nothing is presenting", which the heartbeat now tells
+  apart.
+
+The launcher sets the freerun marker on every launch, in the **exe's own
+folder** (markers are read from `ModuleDir`, so a marker in the install root is
+invisible to `age2_x1\age2_x1.exe`). The self test clears it, so a boot result
+measures the mod and not a second thread on the device.
+
+**Built.** `d3d9.dll` sha256
+`936C2D8A1838B3189E1B37AC4ACE8604AD2D566207C7CAD9884E90C636ABC69A`;
+launcher and self test rebuilt. Desktop self test still **8 of 8**.
+**Proven with a screenshot, not inferred.** A `PrintWindow` capture of the game
+window with a synthetic pose shows the menu on a perspective table at the bottom
+of the screen, and two captures 35 degrees of yaw apart differ in 953 sampled
+pixels - the table really does follow the head while the game is idle. The same
+capture caught a bug before it shipped: the idle pump was copying the backbuffer
+into the frame texture on its own frames, which would have fed our composite back
+into itself. `CompositeCapture` now takes the backbuffer only when `fromGame` is
+true. Final `d3d9.dll` sha256 `EDDB8905...`, desktop self test 8 of 8.
+**Recovery, not surrender.** The pump's first version stopped permanently on
+the first failed Present. Measured on `age2_x1`: the device is legitimately lost
+during the startup movies (`0x88760868` at 3.1 s, real recovery by 5.5 s), so
+the pump died for the whole session and the table was frozen again. It now backs
+off, retries on the next game present, and only gives up after 200 consecutive
+failures. Verified on the expansion: three failures during the movies, then 65
+Hz at the menu, with `composite: table up` and the camera heartbeat resuming.
+
+Final build `B6B4CCE667201634D2C395051451E1F0E6E9C47CB13103BF203B22633218ADA0`
+(the pump-recovery fix plus `KeyTap`); desktop self test 8 of 8 again.
+### Keys, for real: posted messages reach the game's own pump
+
+The keyboard-state pulse alone was unproven. Measured at the menu with the
+`aoe2wxr_keytest.txt` marker (ten pulses of H, logged):
+
+- `key-state: pulsing vk=0x48 for 192 ms` - our side fires;
+- the game does **not** call `GetKeyboardState` at the menu, so nothing was
+  proved by the pulse there;
+- **`msg(get): key-down vk=0x48 (72) scan=0x23`** appears within a second of a
+  `KeyTap` - a posted `WM_KEYDOWN`/`WM_KEYUP` is delivered into the game's own
+  message pump, the same channel that dismisses the startup movies.
+
+So `KeyTap(vk)` is now the primary route for hotkeys (right stick click sends
+both `KeyTap('H')` and a state pulse). The pulse is kept because a running match
+may read the array, but the evidence we have is in favour of the message.
+
+This also removes the last dependency on InputAPI for anything except mouse
+clicks, which are the one thing it has been proven to carry.
+### The 1400x1400 canvas: the wrapper cannot do it
+
+Owner is on 1400x1400 on the headset and 1920x1080 on the desktop, and asked
+whether we can render at the larger size while the game thinks 1280x1024.
+
+Measured, in order:
+
+1. `[d3d9] CustomDisplayWidth/Height` (what the launcher writes, and what our
+   README claimed forces the size): **no effect at all**. Device stays at the
+   game's own 800x600.
+2. `[Dd7to9] DdrawCustomWidth/Height`: also no effect.
+3. `[Dd7to9] DdrawOverrideWidth/Height`: **works**, the device comes up at the
+   requested size - and the game then draws 640x480 in the top-left corner of it
+   (screenshot evidence) and **never performs its 640x480 -> 800x600 mode
+   change**. No `Reset:` line at all; 45 seconds on the movies. Short valid
+   AVIs substituted for the four movies made no difference, so it is the mode
+   switch, not the movie content.
+4. `DdrawUseNativeResolution=1`: same shape, device at 1920x1080, stuck.
+
+So the "scale the game up into a bigger canvas" idea cannot be done by
+configuration. Doing it properly means **our own swap chain at 1400x1400 with
+the game's frame scaled onto it** - a real change to the presentation path, and
+it is not yet known whether the runtime captures a window whose swap chain is
+ours rather than the game's.
+
+Also fixed while testing: the wrapper report looked for `ddraw.ini` and
+`cnc-ddraw.ini` but not `dxwrapper.ini` - the file DxWrapper actually reads - so
+that whole check reported nothing on every run. It now logs the ini it read and
+the effective values:
+
+```
+ddraw: ini 'dxwrapper.ini' we read: Override=0x0 Custom=0x0 UseNative=0 | FullscreenWindowMode=1 CustomDisplay=1280x1024
+```
+
+That one line is the answer to "what does the device actually see" if the
+container supplies its own file.
+### The canvas experiment: mechanism right, output blocked
+
+Owner's instruction mid-session: "move away from assuming we can control Dd7to9
+via dxwrapper.ini". Correct - and the session then proved it twice over.
+
+Built: the canvas override in our own hooks (device backbuffer larger than the
+game's mode, window resized borderless to match, composite scales the frame).
+It works exactly as designed - `sizes: backbuffer=1920x1080 source=800x600`,
+the game's mode switches still happen (640x480 movie -> 800x600 menu), the idle
+pump runs at 65 Hz - and then a whole-canvas red fill appears on screen as an
+exact 800x600 rectangle. Dd7to9 presents only the game's own rect.
+
+Along the way, two false trails worth remembering: the viewport was still
+800x600 so our draw was clipped (that was the "game drawn in the corner" image,
+not the wrapper), and PrintWindow captures were taken while the game had
+switched the display to 800x600.
+
+Canvas is now opt-in (`aoe2wxr_canvas.txt`: `display` or `WxH`), default off,
+and the desktop self test is still 8 of 8. The launcher no longer writes
+CustomDisplayWidth/Height at all.
+
+StretchRect on the device is now hooked (log only) so we can see the wrapper
+scale if it ever does - it never did, which is how the 1:1 truth was found.
+
+Open: whether the runtime captures a window that is ours rather than the game's.
+That is the make-or-break for a 1400x1400 canvas.
+### Assumption corrected: the device is always fullscreen
+
+Owner, same session: the device says `windowed=0` on every run, so assume
+exclusive fullscreen. That reframes the canvas work correctly:
+
+- in fullscreen the DISPLAY MODE is the output - there is no client rect, so the
+  window-resize fight is pointless there and is now skipped when the device is
+  fullscreen;
+- the extra swap chain is harmless but cannot change the capture without a
+  window to fill;
+- the mode is Dd7to9's to set, from the game's own request, and the game's
+  maximum is 1280x1024 - so that is the ceiling.
+
+The self test now reports `windowed / fullscreen` as a fact rather than failing
+on it (`FULLSCREEN (expected on device)`). 10 of 10 on the desktop, including
+the canvas configuration.
+### First real device run: both titles, ten configurations
+
+Owner reported back with all ten logs. What they say:
+
+- **The container display is 1400x1400** - our own client logs
+  `xr: system='OCULUS EUREKA 14 2026-10-06 1400x1400 840x880 BINARY_UDP'`. The
+  game runs **800x600 exclusive fullscreen** inside it, so the runtime stretches
+  an 800x600 image to the panel. That is the quality ceiling at the menu, and
+  the only lever is the game's own resolution.
+- **The intro skip works on device**: three posted messages, `Reset 640x480 ->
+  800x600`, then it stops poking. No ESC, no InputAPI key.
+- **Real head tracking reaches the camera**: `camera: roll=+1.0, +14.7, -34.5,
+  +10.5 deg` with the eye and forward vector moving. That is the owner's head,
+  not a synthetic sweep.
+- **The table renders** (`composite: table up`, eye 1.61 m, fwd near +Z).
+- **The canvas experiment fails on device**: `CreateAdditionalSwapChain
+  800x600 FAILED hr=0x8876086c` - additional swap chains are not available on
+  that fullscreen device. It is moot: the runtime stretches the capture anyway.
+- **`age2_x1` still dies in active mode at ~2 s**, but passive reaches
+  `CreateDevice`. With nohooks also dying, the only shared difference from
+  passive is the InputAPI handshake started in `DllMain` - `WSAStartup` under
+  the loader lock. Deferred to the skip thread (C19).
+
+Also confirmed from the runtime's own packet: the button string is **19**
+characters, not 21 - indices 19/20 (IS_IMMERSIVE / IS_SBS) are not sent.
+### Three fixes from the video and the logs
+
+1. **Trigger clicks at the title screen did nothing.** 46 InputAPI clicks, zero
+   button messages at the game's pump - menus ignore that transport while a
+   match does not. Clicks now post a real button message when the game is idle
+   and use InputAPI when it is presenting (C20).
+2. **The table flashes back to 2D.** Not reproduced on the desktop, so the two
+   candidates are instrumented instead of guessed: a `swapchain: Present` hook
+   (if Dd7to9 presents through an additional swap chain, those frames bypass us)
+   and a self-healing composite that rebuilds a stale frame texture and logs
+   `composite: draw failed` when it happens. The next device log will name it.
+3. **The pump was 77 Hz, not 72.** `1000/72` is 13.9 ms, so a fixed 13 ms Sleep
+   ran fast. Nine periods of 14 ms and one of 13 average 13.9 exactly, with
+   1 ms timer resolution; measured 60 presents per 0.83 s.
+
+Desktop self test 10 of 10; `d3d9.dll` 420BE150...
+### The device suite is now two runs, not ten
+
+The four bisect configurations have finished their job, and the logs prove it:
+
+| Configuration | AoE2 | Conquerors |
+|---|---|---|
+| MOD ON | device + table | was the failure under test |
+| MOD ON + nohooks | device + table | same failure |
+| MOD ON + nodraw | device | same failure |
+| MOD OFF | device | device - worked |
+
+So AoE2 needs neither the nohooks nor the nodraw bisect any more, and
+Conquerors' three non-passive modes cannot be useful until MOD ON boots. A
+device run that repeats them costs ~12 minutes and answers nothing.
+
+`aoe2wxr_selftest.exe` now defaults to **QUICK on a headset** (one run per
+title, MOD ON with the 6DOF check, ~2 minutes) and **FULL on a desktop**, with
+`quick` / `full` to force either. Both verified: quick 2 of 2, full 10 of 10.
+
+Two harness fixes came with it: the pump's startup gate dropped from 10 s to 8 s
+so a short run has time to show a heartbeat, and a run under 20 s REPORTS the
+camera metrics instead of failing them.

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "../log.h"
+#include "cursor_hook.h"
 #include "mouse_probe.h"
 
 namespace wxr {
@@ -33,6 +34,36 @@ long g_mouseMsgs = 0;
 long g_keyMsgs = 0;
 long g_keyPolls = 0;
 bool g_loggedRects = false;
+
+// ---------------------------------------------------------------- held keys
+//
+// InputAPI keyboard does NOT reach this game: measured with K,9 (ESC) and K,36
+// (Enter), both ignored, while the runtime's own key injection works. What the
+// game does read is its key array through GetKeyboardState - "keyboard-state:
+// held 1B" in an earlier log came from that call - so writing that array is the
+// authoritative way to press a key.
+//
+// The table is consulted by all three state APIs. A game that mixes them would
+// otherwise see a key down on one and up on another in the same frame.
+struct Pulse {
+  int vk;
+  DWORD until;  // wall clock, not a counter - see PulseHeld
+};
+Pulse g_pulses[8] = {0};
+
+// True while vk is being held.
+//
+// The hold expires by CLOCK, not by calls. It was a countdown consumed by
+// GetKeyboardState at first, which is a trap: a game that reads keys through
+// GetAsyncKeyState alone would never consume it and the key would be held for
+// the rest of the session. Time is the only thing all three APIs agree on.
+bool PulseHeld(int vk) {
+  const int k = vk & 0xFF;
+  const DWORD now = GetTickCount();
+  for (int i = 0; i < 8; ++i)
+    if (g_pulses[i].vk == k && (LONG)(g_pulses[i].until - now) > 0) return true;
+  return false;
+}
 
 // ---------------------------------------------------------------- logging
 
@@ -155,20 +186,16 @@ BOOL WINAPI Hooked_GetMessageA(LPMSG msg, HWND wnd, UINT min, UINT max) {
 SHORT WINAPI Hooked_GetKeyState(int vk) {
   const SHORT r = g_realGetKeyState ? g_realGetKeyState(vk) : 0;
   NotePoll("GetKeyState", vk, r);
+  if (PulseHeld(vk)) return (SHORT)(r | 0x8000);
   return r;
 }
 
 SHORT WINAPI Hooked_GetAsyncKeyState(int vk) {
   const SHORT r = g_realGetAsyncKeyState ? g_realGetAsyncKeyState(vk) : 0;
   NotePoll("GetAsyncKeyState", vk, r);
+  if (PulseHeld(vk)) return (SHORT)(r | 0x8000);
   return r;
 }
-
-struct Pulse {
-  int vk;
-  int left;
-};
-Pulse g_pulses[8] = {0};
 
 BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
   const BOOL r = g_realGetKeyboardState ? g_realGetKeyboardState(out) : FALSE;
@@ -176,16 +203,17 @@ BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
   // and we report success even if the real call failed: on WinlatorXR the game
   // window is frequently not the foreground window, GetKeyboardState returns
   // FALSE, and the game would otherwise read an empty array.
+  bool injected = false;
   if (out) {
     for (int i = 0; i < 8; ++i) {
-      if (g_pulses[i].left > 0) {
+      if (PulseHeld(g_pulses[i].vk)) {
         out[g_pulses[i].vk & 0xFF] = 0x80;
-        --g_pulses[i].left;
+        injected = true;
       }
     }
     MouseProbeOnKeyboardState(out);
   }
-  if (r && out && Verbose()) {
+  if ((r || injected) && out && Verbose()) {
     // Only the keys a game of this era actually binds, so the line stays
     // readable. Bit 0x80 = held.
     static const int kInteresting[] = {VK_SHIFT, VK_CONTROL, VK_MENU, VK_ESCAPE,
@@ -204,7 +232,7 @@ BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
     }
     if (n) Log("keyboard-state: held%s", buf);
   }
-  return r;
+  return (r || injected) ? TRUE : FALSE;
 }
 
 BOOL WINAPI Hooked_SetCursorPos(int x, int y) {
@@ -298,6 +326,58 @@ int PatchUser32() {
 }
 
 }  // namespace
+
+void KeyPulse(int vk, int polls) {
+  if (polls <= 0) polls = 1;
+
+  // The hold is a duration, so it expires even if the game only reads keys
+  // through GetAsyncKeyState. ~16 ms per "poll" is one frame at 60 Hz; a
+  // minimum keeps a 1-poll pulse visible to a game that samples slowly.
+  DWORD holdMs = (DWORD)polls * 16;
+  if (holdMs < 40) holdMs = 40;
+  const DWORD until = GetTickCount() + holdMs;
+  const int k = vk & 0xFF;
+
+  // Re-pulsing a key already held just extends the hold; otherwise take the
+  // first free slot. Logged because a pulse that never shows up in the log is
+  // a pulse that was never asked for, which is a different bug from one that
+  // the game ignores.
+  auto expired = [](const Pulse& p) {
+    return (LONG)(p.until - GetTickCount()) <= 0;
+  };
+  for (int i = 0; i < 8; ++i) {
+    if (!expired(g_pulses[i]) && g_pulses[i].vk == k) {
+      g_pulses[i].until = until;
+      Log("key-state: re-pulsing vk=0x%02X for %lu ms", k, (unsigned long)holdMs);
+      return;
+    }
+  }
+  for (int i = 0; i < 8; ++i) {
+    if (expired(g_pulses[i])) {
+      g_pulses[i].vk = k;
+      g_pulses[i].until = until;
+      Log("key-state: pulsing vk=0x%02X for %lu ms", k, (unsigned long)holdMs);
+      return;
+    }
+  }
+  Log("key-state: no free pulse slot for vk=0x%02X - dropped", k);
+}
+
+void KeyTap(int vk) {
+  const HWND w = CursorHookGameWindow();
+  if (!w) {
+    Log("keytap: no game window - vk=0x%02X dropped", vk & 0xFF);
+    return;
+  }
+  const int k = vk & 0xFF;
+  const UINT scan = MapVirtualKeyA((UINT)k, MAPVK_VK_TO_VSC);
+  const LPARAM down = 1 | ((LPARAM)scan << 16);
+  const LPARAM up = down | (1L << 30) | (1L << 31);
+  PostMessageA(w, WM_KEYDOWN, (WPARAM)k, down);
+  Sleep(30);
+  PostMessageA(w, WM_KEYUP, (WPARAM)k, up);
+  Log("keytap: posted key vk=0x%02X (scan=0x%02X) to the game window", k, scan);
+}
 
 bool MsgHookInstall() {
   if (g_slotPeek || g_slotGet) return true;

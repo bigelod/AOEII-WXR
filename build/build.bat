@@ -40,7 +40,7 @@ echo === compiling
 pushd "%OUT%"
 cl /nologo /c /O2 /MT /W4 /EHsc /GS- /DNDEBUG /D_CRT_SECURE_NO_WARNINGS ^
    /DWIN32_LEAN_AND_MEAN "%ROOT%\src\log.cpp" "%ROOT%\src\d3d9_proxy.cpp" ^
-   "%ROOT%\src\input\cursor_hook.cpp" "%ROOT%\src\input\intro_skip.cpp" "%ROOT%\src\input\msg_hook.cpp" "%ROOT%\src\input\mouse_probe.cpp" "%ROOT%\src\xr\client.cpp" "%ROOT%\src\render\composite.cpp" "%ROOT%\src\render\table.cpp" "%ROOT%\src\input\pointer.cpp"
+   "%ROOT%\src\input\cursor_hook.cpp" "%ROOT%\src\input\intro_skip.cpp" "%ROOT%\src\input\msg_hook.cpp" "%ROOT%\src\input\mouse_probe.cpp" "%ROOT%\src\xr\client.cpp" "%ROOT%\src\render\composite.cpp" "%ROOT%\src\probe_window.cpp" "%ROOT%\src\render\table.cpp" "%ROOT%\src\input\pointer.cpp"
 if errorlevel 1 (
   popd
   echo ERROR: compile failed
@@ -49,8 +49,8 @@ if errorlevel 1 (
 
 echo === linking
 link /nologo /DLL /MACHINE:X86 /OUT:d3d9.dll /DEF:"%ROOT%\src\d3d9.def" ^
-     log.obj d3d9_proxy.obj cursor_hook.obj intro_skip.obj msg_hook.obj mouse_probe.obj client.obj composite.obj table.obj pointer.obj ^
-     kernel32.lib user32.lib advapi32.lib ws2_32.lib
+     log.obj d3d9_proxy.obj cursor_hook.obj intro_skip.obj msg_hook.obj mouse_probe.obj client.obj composite.obj probe_window.obj table.obj pointer.obj ^
+     kernel32.lib user32.lib advapi32.lib ws2_32.lib winmm.lib gdi32.lib
 if errorlevel 1 (
   popd
   echo ERROR: link failed

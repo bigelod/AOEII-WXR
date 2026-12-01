@@ -35,4 +35,13 @@ bool MsgHookInstall();
 // edge-detecting consumer needs to see.
 void KeyPulse(int vk, int polls);
 
+// Post a real key message (WM_KEYDOWN + WM_KEYUP) to the game window.
+//
+// This is the same mechanism that dismisses the startup movies, which is the
+// only key delivery measured to work in this process: no focus, no input
+// transport, and the game's own window procedure receives it as a message.
+// A game that reads keys through messages rather than the state array (or
+// through DirectInput, which neither hook can reach) still sees this.
+void KeyTap(int vk);
+
 }  // namespace wxr

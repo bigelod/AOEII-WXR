@@ -199,8 +199,12 @@ void EnsureDxwrapperIni(const char* dir) {
       "Dd7to9 = 1\n"
       "[d3d9]\n"
       "FullscreenWindowMode = 1\n"
-      "CustomDisplayWidth = 1280\n"
-      "CustomDisplayHeight = 1024\n";
+      // CustomDisplayWidth/Height deliberately NOT written. Measured
+      // 2026-11-30: with a canvas bigger than the game, their presence makes
+      // Dd7to9 STRETCH the game to the canvas instead of blitting it 1:1, and
+      // they do nothing at all when the device matches the game. The mod scales
+      // the frame itself, so the wrapper must not.
+      ;
 
   char path[MAX_PATH];
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\dxwrapper.ini", dir);
@@ -270,6 +274,20 @@ void Launch(int index, HWND wnd) {
       g_unmoddedBox && SendMessageA(g_unmoddedBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
   MoveModFiles(dir, unmodded);
   EnsureDxwrapperIni(dir);
+
+  // The game's menu presents NOTHING once it settles - measured: no presents on
+  // mouse movement, none on hover - so our table and pointer would be a frozen
+  // photograph. The idle pump presents in the game's silence. It is a marker
+  // file rather than a setting because the DLL reads it from the game's own
+  // folder, and both titles have their own folder.
+  {
+    char pf[MAX_PATH];
+    _snprintf_s(pf, sizeof(pf), _TRUNCATE, "%s\\aoe2wxr_freerun.txt", dir);
+    HANDLE h = CreateFileA(pf, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    Log("idle pump: freerun marker set in '%s'", dir);
+  }
   // Un-modded = PASSIVE logging, not removal: a crash still leaves a log.
   {
     char pf[MAX_PATH];
