@@ -49,6 +49,7 @@ rather than published with any one of them.
 | **[TIPS.md](TIPS.md)** | Hard-won advice - architectural decisions and working method | before deciding anything |
 | **[FIRST_STEPS.md](FIRST_STEPS.md)** | Staged plan from zero to 6DOF, with human checkpoints | as the working plan |
 | **[TOOLS.md](TOOLS.md)** | Toolchain, injection vectors, testing without a headset | as needed |
+| **[VD2XRAPI05.md](VD2XRAPI05.md)** | The PC-side relay that feeds real Quest poses into a mod over VDXR, and how to test in a closed loop on the desktop | when testing on the PC |
 | **[XRAPI_UPGRADE.md](XRAPI_UPGRADE.md)** | Moving an existing port from 0.4/0.5 to 0.6 or 0.7, and why not to rush | only once a port works |
 | **[PROJECT_PLAN.md](PROJECT_PLAN.md)** | Template to copy per game; starts with an owner intake interview | at the start of each port |
 
@@ -146,6 +147,8 @@ Each is explained where it is cited.
 | Tracking is 25% too fast in a flat-window mode | The window is HMD-attached. Read bool 19 (`IS_IMMERSIVE`) and damp - about 0.8 - when it is set. |
 | On 0.6: buttons and sticks work, no poses | You did not declare any spaces. 0.6 returns poses only for locate pairs you asked for. |
 | A pose is all zeros | On 0.6 that means "could not be located", not the origin. |
+| The headset shows black where the game should be | A composition quad closer than the runtime's near plane renders black, not clipped. 0.019 m / 0.75 in does it; use ~0.3 m and keep the angular size. |
+| A tool started from your shell dies when you close it | It inherited your console, and closing that console takes the caller with it. Give it its own window (see `VD2XRAPI05.md`). |
 | Testing a change that appears to do nothing | The build stamp. Embed `__DATE__ __TIME__`, log it on line 1, and refuse to deploy a binary older than the newest source file. |
 | A shipped default change does nothing on the test device | A saved config is overriding it. Check the device's own INI. |
 

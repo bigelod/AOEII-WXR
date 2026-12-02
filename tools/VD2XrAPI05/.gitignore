@@ -1,0 +1,13 @@
+# Build output and the fetched OpenXR SDK are not source.
+external/
+bin/
+obj/
+.vs/
+x64/
+*.user
+*.VC.db
+*.VC.opendb
+*.suo
+
+# Runtime log written by run.cmd
+*.log

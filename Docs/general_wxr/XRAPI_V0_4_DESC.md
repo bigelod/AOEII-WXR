@@ -191,7 +191,7 @@ Indexed from 0:
 | 25 | IPD, metres |
 | 26 | FOV x (tangent of the half-angle the runtime wants covered) |
 | 27 | FOV y |
-| 28 | **frame id / HMD_SYNC** - see section 5 |
+| 28 | **frame id / HMD_SYNC** - integer token, see section 5 |
 
 Then the bool string, then the HMD name. **Ignore trailing tokens** you do not
 recognise; the format gains fields at the end between versions, and a strict
@@ -388,9 +388,10 @@ field can be set to zero at all.
 ## 5. The red sync pixel - the most important section here
 
 **WinlatorXR reads a shade of red from the top-left corner of the captured
-frame to learn which frame it is looking at.** `HMD_SYNC` arrives as float 28
-of the inbound packet; the game draws it back as red, 0-255, in the top-left
-corner of what it renders.
+frame to learn which frame it is looking at.** `HMD_SYNC` is token 28 of the
+inbound packet - the runtime writes it with `%d`, so it arrives as `64`, not
+`64.000`, and its useful range is `0..255`; the game draws it back as red in
+the top-left corner of what it renders.
 
 ```c
 int r = (int)(sync + 0.5f);              /* clamp 0..255 */
@@ -429,6 +430,12 @@ with correct sync feels better than one at 72 fps without it.
   exactly one pixel, at (0,0), as BGRA - so geometrically one pixel would do.
   Draw ten anyway, as HWXR does: it costs nothing and it survives a border, a
   scaling pass or an odd window size shifting the corner by a pixel.
+- **[runtime] The value is an integer in `0..255`, and it is not a timestamp.**
+  `XrVersion01.encode` formats `HMD_SYNC` with `%d` and the counter wraps at
+  256. If your mod builds its own packet, print it with `%d`: `%.3f` yields
+  `0.000`, and at least one client (`SixDOFinator`) parses that token with
+  `int.TryParse` and spins until it changes, so a float-formatted sync hangs it.
+  Parse defensively in the other direction - accepting `64.000` costs one line.
 - **In side-by-side, draw it twice** - top-left of the full frame *and*
   top-left of the right-eye half - so whichever half the runtime samples
   carries the id.

@@ -24,6 +24,8 @@
 #include <stdarg.h>
 #include <tlhelp32.h>
 
+#include "../clear_markers.h"
+
 namespace {
 
 #define IDC_TITLE_AOK 1001
@@ -398,6 +400,29 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
   Detect();
   Log("root=%s aok=%d x1=%d", g_root, g_targets[0].present ? 1 : 0,
       g_targets[1].present ? 1 : 0);
+
+  // A crashed self test - or a diagnostic someone left running - can leave
+  // markers that silently change this launch: nohooks makes MOD ON lie, nodraw
+  // reports "we drew nothing", freerun moves the frame clock. Clear them for
+  // BOTH title folders before anything starts, and log what was removed.
+  {
+    const char* dirs[2] = {g_root, NULL};
+    char x1[MAX_PATH];
+    _snprintf_s(x1, sizeof(x1), _TRUNCATE, "%s\\age2_x1", g_root);
+    dirs[1] = x1;
+    for (int i = 0; i < 2; ++i) {
+      char names[512];
+      char settings[512];
+      const int n = aoe2wxr::ClearStaleTestMarkers(dirs[i], names, sizeof(names));
+      aoe2wxr::DescribeSettings(dirs[i], settings, sizeof(settings));
+      if (n > 0)
+        Log("markers: cleared %d stale test marker(s) in '%s': %s", n, dirs[i],
+            names);
+      else
+        Log("markers: none left over in '%s'", dirs[i]);
+      if (settings[0]) Log("markers: settings in force in '%s': %s", dirs[i], settings);
+    }
+  }
 
   if (!g_targets[0].present && !g_targets[1].present) {
     // Stay open: a missing install is something to SHOW, not something to

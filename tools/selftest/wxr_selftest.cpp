@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../clear_markers.h"
+
 namespace {
 
 char g_root[MAX_PATH] = {0};
@@ -658,6 +660,39 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
   char* slash = strrchr(g_root, '\\');
   if (slash) *slash = 0;
 
+  // A run that crashed (device reset, killed process, pulled stick) leaves its
+  // markers behind, and they silently change the NEXT run: a leftover
+  // aoe2wxr_nodraw.txt reports "our drawing: none", a leftover nohooks makes MOD
+  // ON look like MOD OFF. Clear them in both title folders before anything is
+  // measured, and say so in the summary - a clean start must be visible.
+  char markerNote[512];
+  markerNote[0] = 0;
+  {
+    char dirs[2][MAX_PATH];
+    _snprintf_s(dirs[0], MAX_PATH, _TRUNCATE, "%s", g_root);
+    _snprintf_s(dirs[1], MAX_PATH, _TRUNCATE, "%s\\age2_x1", g_root);
+    for (int d = 0; d < 2; ++d) {
+      char names[512];
+      char settings[512];
+      const int n =
+          aoe2wxr::ClearStaleTestMarkers(dirs[d], names, sizeof(names));
+      aoe2wxr::DescribeSettings(dirs[d], settings, sizeof(settings));
+      char line[256];
+      if (n > 0)
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "stale test markers cleared in %s: %s\r\n", dirs[d], names);
+      else
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "no stale test markers in %s\r\n", dirs[d]);
+      strcat_s(markerNote, sizeof(markerNote), line);
+      if (settings[0]) {
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "settings in force in %s: %s\r\n", dirs[d], settings);
+        strcat_s(markerNote, sizeof(markerNote), line);
+      }
+    }
+  }
+
   int answer = IDYES;
   if (!autoRun) answer = MessageBoxA(
       NULL,
@@ -700,6 +735,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
 
   char summary[16384];
   summary[0] = 0;
+  // What the clean start found, so a stale marker can never be invisible.
+  if (markerNote[0]) strcat_s(summary, sizeof(summary), markerNote);
   int passed = 0, total = 0;
   bool askedRoll = false;  // the roll question is asked once per suite
 

@@ -228,6 +228,12 @@ input and warps the pointer, the game does **not** need the foreground to be
 driven, so a `nofocus` flag lets a test run leave the owner's window focused.
 Manual play is the opposite - say which is active in the log.
 
+**A long-running tool started from your own shell owns your shell.** A console
+process inherits the caller's console window, so closing it kills the caller
+too - the owner lost an editor session this way. Allocate a console of your own,
+or launch through `start` / `Start-Process`, so the tool gets its own taskbar
+entry and can be closed without taking the workspace with it.
+
 One caveat before investing: none of this exists on a headset, which has one
 display. Do the minimum that stops the desktop being taken away, and spend the
 rest of the effort on the device.

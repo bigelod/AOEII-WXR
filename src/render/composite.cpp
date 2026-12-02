@@ -432,9 +432,11 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
   // aoe2wxr_flat.txt selects a flat 2D presentation instead: useful only as a
   // control, to prove how much of a skew comes from the runtime's transform
   // rather than from us.
-  // Menus are presented FLAT whatever the marker says: the runtime shows them
-  // non-VR, and the game does not present at a menu, so without our flat draw
-  // the window stays on the last movie frame (black).
+  // Menus and modals are presented FLAT whatever the marker says: the runtime
+  // shows them non-VR, and the game does not present them at all, so without
+  // our flat draw the window keeps the last flipped frame (a black intro movie,
+  // or a frozen match). AeInGame() is 0 in both cases - menu by resolution,
+  // modal by the game having stopped presenting - so one test covers both.
   const bool menu = (AeInGame() == 0);
   static int flatMode = -1;
   if (flatMode < 0) {

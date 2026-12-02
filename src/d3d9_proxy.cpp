@@ -574,10 +574,13 @@ HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
   // The ray, onto the table, to a pixel. Runs before the draw so the crosshair
   // and the game cursor are one frame old at worst.
   if (!g_passive && !g_nodraw) {
-    // Capture only what the game drew. On an idle present the backbuffer holds
-    // OUR last composite, so capturing there would feed the table back into the
-    // frame texture.
-    if (fromGame) wxr::CompositeCapture(self);
+    // Capture what the game drew. On an idle present the backbuffer holds the
+    // game's frame only, because every present ends by restoring it (see
+    // g_texSurfRestore) - which is what makes capturing on the idle pump safe
+    // AND necessary: a MODAL (F10, Alt+D diplomacy, pause) is drawn by the game
+    // and never flipped, so it exists only in the backbuffer. Capturing during
+    // the quiet is the only way that screen reaches the window at all.
+    if (fromGame || !g_inGame) wxr::CompositeCapture(self);
     wxr::PointerUpdate();
   }
 
@@ -606,7 +609,7 @@ HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
     wxr::CompositeDraw(self);
 
     const wxr::XrState& stc = wxr::XrGetState();
-    int sync = stc.valid ? stc.frameId : 0;
+    int sync = (stc.valid && g_inGame) ? stc.frameId : 0;
     if (sync < 0) sync = 0;
     if (sync > 255) sync = 255;
     D3DRECT sq = {0, 0, 10, 10};
@@ -661,8 +664,12 @@ HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
   // straight into the backbuffer, which is why it was used for the probe. The
   // runtime samples BGRA at (0,0) and only acts on a frame whose red changed,
   // so the id must vary with the packet, not with our frame counter.
+  // Flat frames (menu, modal) carry NO sync pixel: MODE_VR is 0 there, the
+  // runtime is not sampling frames, and a red dot in the corner of a menu is
+  // just a red dot. The corner is cleared to black instead, so nothing from the
+  // last table frame can survive in a letterbox area.
   const wxr::XrState& st = wxr::XrGetState();
-  int sync = st.valid ? st.frameId : 0;
+  int sync = (st.valid && g_inGame) ? st.frameId : 0;
   if (sync < 0) sync = 0;
   if (sync > 255) sync = 255;
 

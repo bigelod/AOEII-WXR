@@ -107,3 +107,36 @@ screen-filling circle in our canvas is the measurement for the second.
 - Clicks to reach a match (800x600 client space, in order as observed):
   (441,349), (570,357), (365,87), (537,171), (79,564) - intent not yet
   confirmed by the owner, so they are coordinates only, not a script.
+## Paused/modal presentation and the pointer (owner, 2026-12-01)
+
+- **Every pop-up stops the game rendering.** Measured for Alt+D diplomacy, the
+  F10 main menu, the F3 pause screen and loading. So "the game is not
+  presenting" is a sufficient and simple definition of paused, and it needs no
+  key tracking.
+- **Policy: paused = non-VR (MODE_VR 0), running = VR (MODE_VR 1).** The state
+  is resolution AND presents: a match resolution (wider than 800) that is
+  presenting means the table; anything else is flat. 500 ms to enter, 400 ms of
+  quiet to leave.
+- **The scroll block is unconditional, not drag-only.** The pointer is held
+  8 px inside the frame on every ray hit and every click
+  (`aoe2wxr_edgemargin.txt` overrides, 0 disables), and `ClipCursor` holds the
+  OS cursor inside the same margin twice a second while the game is foreground,
+  so a mouse moved by anybody - our warp, the runtime, Virtual Desktop - cannot
+  reach the game's edge-scroll zone. The clip is released whenever the game is
+  not the foreground window, so it can never trap the desktop cursor.
+- **Later: grip-drag the map.** A grip on the flat map should "grab the map" and
+  move it with the hand's X/Z motion (6DOF), the natural VR replacement for edge
+  scrolling. Not built.
+## Stale markers are cleared at start-up (owner, 2026-12-01)
+
+- **The launcher and the self test clear transient test markers before they do
+  anything**, in BOTH title folders, and log what they removed. A crashed run
+  used to leave `nohooks`/`nodraw`/`freerun` behind, and the next run then
+  measured the wrong thing with nothing in the log to say why.
+- The list is in `tools/clear_markers.h` (shared by both exes): freerun,
+  passive, nohooks, nodraw, noprobe, probe, canvas, verbose, nofocus, clicks,
+  keytest, redtest, noskip, stateblock.
+- **Settings are never deleted, only reported**: roll, monitor, edgemargin,
+  table, spoof, flat, fullscreen. They are choices, and `aoe2wxr_roll.txt` in
+  particular is what the roll question writes - a stale value has to be visible
+  in the log rather than silently removed.

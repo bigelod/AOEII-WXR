@@ -1,0 +1,5 @@
+// Windows resources: the PC-on-wheels icon, as resource id 1.
+// MSBuild's <ApplicationIcon> did not produce an RT_ICON in this project, so the
+// icon is compiled explicitly. LoadAppIcon() tries id 1 first.
+
+1 ICON "assets\\icon.ico"

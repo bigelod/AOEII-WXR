@@ -145,6 +145,30 @@ runs" - yes. "The numbers are right" - no.
 A capture of a real device packet pasted into the tester closes most of that
 gap, which is why logging the raw packet verbatim is worth doing.
 
+### VD2XrAPI05 - the real runtime, on the PC **[proven]**
+
+`tools/VD2XrAPI05` in this repository. A Windows relay that opens an OpenXR
+session on **Virtual Desktop's VDXR** runtime, reads the owner's own head and
+hands, and emits **XrAPI 0.4 / 0.5** packets to `127.0.0.1:7872` byte-for-byte
+as the runtime does - while the mod is still an ordinary desktop window.
+
+It is the step between the synthetic tester and the headset: real poses, real
+buttons, real tracking loss, and the exact wire format, all without a deploy.
+It also consumes `7278` and `7728`, so haptics, mode changes and InputAPI
+messages take their real path.
+
+Requirements are non-negotiable: Virtual Desktop + VDXR active (it refuses
+SteamVR and the Oculus runtime by name), and 0.4/0.5 only - no sync pixel, so
+that still has to be verified on device. Full setup, log contract, flag matrix
+and the closed-loop recipe: **[VD2XRAPI05.md](VD2XRAPI05.md)**.
+
+Two things about it generalise beyond the tool. Windows Graphics Capture is
+used instead of Desktop Duplication **because Virtual Desktop is already
+capturing the desktop** - a second duplication on the same output fails. And a
+composition quad nearer than the runtime's near plane draws black rather than
+clipping, so "put the screen 0.75 in from the face" is a black screen; keep the
+distance and change the size to keep the angular size.
+
 ### WXRKeyboard and XeRxKEYs **[proven - read the source]**
 
 Two C# projects at <https://github.com/bigelod> that are the reference

@@ -5,6 +5,7 @@
 
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>  // atoi, for the edge margin file
 #include <math.h>
 
 #include "../log.h"
@@ -31,6 +32,58 @@ int g_lastPy = -1;
 unsigned g_w = 0;
 unsigned g_h = 0;
 bool g_loggedInjection = false;
+
+// --------------------------------------------------------------- edge margin
+//
+// The game scrolls the map when the pointer reaches the window border, and a
+// drag that starts inside the view can never leave it: the scroll moves the
+// WORLD, not the pointer, so a drag box (or a building placement) stops growing
+// at one screen. On the table there is no reason to reach the last few pixels -
+// the game's own edge scrolling is useless in VR - so the pointer, and every
+// click that follows it, is held that far inside.
+//
+// 8 px, from the owner's "maybe 5 around all sides": a value AT the boundary can
+// still be inside the trigger zone, and 8 of 1920 is 0.4% of the width, which
+// no one can see. aoe2wxr_edgemargin.txt overrides it with one integer
+// (0 disables, 64 is the ceiling).
+int EdgeMargin() {
+  static int margin = -1;
+  if (margin >= 0) return margin;
+  margin = 8;
+  char p[MAX_PATH];
+  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\aoe2wxr_edgemargin.txt",
+              ModuleDir());
+  HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    char b[16] = {0};
+    DWORD got = 0;
+    ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+    CloseHandle(h);
+    const int v = atoi(b);
+    margin = (v < 0) ? 0 : (v > 64 ? 64 : v);
+  }
+  Log("pointer: edge margin %d px - the pointer cannot reach the border, so "
+      "the game cannot edge-scroll",
+      margin);
+  return margin;
+}
+
+// Hold a game pixel inside the frame by the edge margin. One place, so the
+// crosshair, the warped cursor and every posted click agree.
+void ClampToFrame(int& px, int& py) {
+  const int m = EdgeMargin();
+  const int maxX = (int)g_w - 1;
+  const int maxY = (int)g_h - 1;
+  const int loX = (m * 2 < maxX) ? m : 0;
+  const int loY = (m * 2 < maxY) ? m : 0;
+  const int hiX = maxX - loX;
+  const int hiY = maxY - loY;
+  if (px < loX) px = loX;
+  if (px > hiX) px = hiX;
+  if (py < loY) py = loY;
+  if (py > hiY) py = hiY;
+}
 
 void RotateByQuat(const float q[4], float x, float y, float z, float out[3]) {
   const float ux = q[0], uy = q[1], uz = q[2], w = q[3];
@@ -117,6 +170,7 @@ void SendClick(bool right) {
     Log("pointer: click with no hit and no history - dropped");
     return;
   }
+  if (g_w && g_h) ClampToFrame(px, py);  // never on the border: no edge scroll
 
   // Menu (game not presenting): post the message. Match (presenting): InputAPI,
   // which is proven there.
@@ -176,6 +230,50 @@ void DriveGameCursor(int px, int py) {
   }
 }
 
+// ------------------------------------------------------- keep it off the edge
+//
+// Blocking the scroll in our own maths is not enough: the pointer can be moved
+// by somebody else too - the runtime's own mouse in non-VR mode, Virtual
+// Desktop's laser, and the game's own re-centring. All of them go through the
+// OS cursor, so the OS is the one place that can bind them: ClipCursor refuses
+// to place the cursor outside the rect, whoever asks.
+//
+// The game sets its own clip rect (that is why DriveGameCursor clears it before
+// warping), so ours has to be re-applied; every 500 ms is enough because a
+// lost clip only matters for the instant before the next present. The clip is
+// only held while the game is the foreground window, so it can never trap the
+// mouse on the desktop.
+void MaintainCursorClip() {
+  static DWORD last = 0;
+  const DWORD now = GetTickCount();
+  if (last && now - last < 500) return;
+  last = now;
+
+  const HWND wnd = CursorHookGameWindow();
+  if (!wnd) return;
+  if (GetForegroundWindow() != wnd) {
+    ClipCursor(NULL);
+    return;
+  }
+  RECT c;
+  if (!GetClientRect(wnd, &c)) return;
+  POINT tl = {c.left, c.top};
+  POINT br = {c.right, c.bottom};
+  if (!ClientToScreen(wnd, &tl) || !ClientToScreen(wnd, &br)) return;
+
+  const int m = EdgeMargin();
+  RECT clip = {tl.x + m, tl.y + m, br.x - m, br.y - m};
+  if (clip.right - clip.left < 8 || clip.bottom - clip.top < 8) return;
+  if (!ClipCursor(&clip)) {
+    static bool told = false;
+    if (!told) {
+      told = true;
+      Log("pointer: ClipCursor refused - the OS window keeps its own clip, so "
+          "only our own warps are held off the edge");
+    }
+  }
+}
+
 }  // namespace
 
 void PointerSetFrameSize(unsigned w, unsigned h) {
@@ -186,6 +284,11 @@ void PointerSetFrameSize(unsigned w, unsigned h) {
 const PointerHit& Pointer() { return g_hit; }
 
 void PointerUpdate() {
+  // Before the pose check, deliberately: the clip has to hold even when no
+  // runtime is speaking (a PC session driven by the desktop mouse), which is
+  // exactly the case where somebody else is moving the cursor.
+  MaintainCursorClip();
+
   const XrState& st = XrGetState();
   if (!st.valid) return;
 
@@ -309,10 +412,7 @@ void PointerUpdate() {
   if (g_w && g_h) {
     g_hit.px = (int)(u * (float)g_w);
     g_hit.py = (int)(v * (float)g_h);
-    if (g_hit.px < 0) g_hit.px = 0;
-    if (g_hit.py < 0) g_hit.py = 0;
-    if (g_hit.px >= (int)g_w) g_hit.px = (int)g_w - 1;
-    if (g_hit.py >= (int)g_h) g_hit.py = (int)g_h - 1;
+    ClampToFrame(g_hit.px, g_hit.py);
     g_lastPx = g_hit.px;  // remembered for clicks fired when the ray misses
     g_lastPy = g_hit.py;
     // Rate-limited at verbose: a sweep of the controller should trace a path
