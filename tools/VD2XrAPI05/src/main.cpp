@@ -171,6 +171,8 @@ struct Config {
   bool forceGameMonitor = false;  // project the full monitor as the game layer
   int monitor = 0;
   float screenDistance = 2.2f;  // flat desktop plane distance
+  float captureGamma = 1.15f;   // darkens captures to offset compositor washout
+  float captureScale = 0.92f;
   float gameDistance = 0.40f;   // face-locked quad distance; below 0.019 m is black
   float gameScale = 1.0f;       // face-locked quad size, >1 overscans the view
   float screenFov = 58.0f;     // flat plane width in degrees
@@ -1592,7 +1594,12 @@ bool InitBlitPipeline() {
   if (g_blitReady) return true;
   if (!g_xr.d3dDevice) return false;
 
-  static const char* kBlitHlsl = R"(
+  // The capture shader darkens the image: the compositor lifts midtones and
+  // greys the blacks, and that cannot be fixed at the swapchain (only UNORM
+  // formats are offered), so it is compensated here. Sprites, the cursor and the
+  // floor do NOT use this shader.
+  char hlsl[2048] = {};
+  std::snprintf(hlsl, sizeof(hlsl), R"(
 Texture2D src : register(t0);
 SamplerState samp : register(s0);
 struct VSOut {
@@ -1610,11 +1617,12 @@ float4 PSMain(VSOut i) : SV_Target {
   return src.Sample(samp, i.uv);
 }
 float4 PSMainOpaque(VSOut i) : SV_Target {
-  // Captured panels are opaque: force alpha 1 so a runtime that composites with
-  // source alpha cannot wash the image out against whatever is behind it.
-  return float4(src.Sample(samp, i.uv).rgb, 1.0);
+  float3 c = src.Sample(samp, i.uv).rgb;
+  c = pow(max(c, 0.0), %.4f) * %.4f;
+  return float4(c, 1.0);
 }
-)";
+)", g_cfg.captureGamma, g_cfg.captureScale);
+  const char* kBlitHlsl = hlsl;
 
   ComPtr<ID3DBlob> vsBlob;
   ComPtr<ID3DBlob> psBlob;
@@ -2206,24 +2214,39 @@ bool CreateFloorTexture() {
   if (!g_xr.d3dDevice) return false;
 
   constexpr int size = 1024;
-  constexpr int cells = 8;
+  constexpr int cells = 16;  // 1 m squares on the 16 m floor
   constexpr int cell = size / cells;
-  constexpr int lineWidth = 4;  // 3 px core plus a 1 px fade
+  // Neon: a white-hot core with a Gaussian green halo, rather than a hard line.
+  constexpr float sigma = 3.0f;
+  constexpr float coreRadius = 1.5f;
   std::vector<uint32_t> pixels(static_cast<size_t>(size) * size, 0xFF000000u);
 
   for (int y = 0; y < size; ++y) {
     for (int x = 0; x < size; ++x) {
       const int mx = x % cell;
       const int my = y % cell;
-      const int distance =
-          std::min(std::min(mx, cell - mx), std::min(my, cell - my));
-      if (distance >= lineWidth) continue;  // black between the lines
+      const float dx = static_cast<float>(std::min(mx, cell - mx));
+      const float dy = static_cast<float>(std::min(my, cell - my));
 
-      // Bright neon core, fading to black at the edge of the line.
-      const float t = 1.0f - static_cast<float>(distance) / lineWidth;
-      const uint32_t r = static_cast<uint32_t>(24.0f * t);
-      const uint32_t g = static_cast<uint32_t>(255.0f * t);
-      const uint32_t b = static_cast<uint32_t>(130.0f * t);
+      // Gaussian falloff from each axis' nearest line, combined as a union so a
+      // crossing glows like two tubes meeting.
+      const float gx = std::exp(-(dx * dx) / (2.0f * sigma * sigma));
+      const float gy = std::exp(-(dy * dy) / (2.0f * sigma * sigma));
+      const float glow = 1.0f - (1.0f - gx) * (1.0f - gy);
+      const float core = (dx < coreRadius || dy < coreRadius) ? 1.0f : 0.0f;
+      const float intensity =
+          std::clamp(std::max(core, glow * 0.9f), 0.0f, 1.0f);
+      if (intensity <= 0.004f) continue;  // black between the lines
+
+      // Matrix green: no red at all, and the core only brightens the green
+      // instead of turning it white.
+      const float coreBoost = core;
+      const uint32_t r =
+          static_cast<uint32_t>((coreBoost * 90.0f) * intensity);
+      const uint32_t g =
+          static_cast<uint32_t>((200.0f + coreBoost * 55.0f) * intensity);
+      const uint32_t b =
+          static_cast<uint32_t>((55.0f + coreBoost * 75.0f) * intensity);
       pixels[static_cast<size_t>(y) * size + x] =
           (255u << 24) | (r << 16) | (g << 8) | b;
     }
@@ -4198,7 +4221,7 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     // the player rather than something glued to the head (which made people
     // seasick with the skybox). 20 x 20 m, 2.5 m grid cells, 1.5 m below the eye.
     if (g_floorLayer.active && AcquireBlitRelease(g_floorLayer)) {
-      const float floorSize = 20.0f;
+      const float floorSize = 16.0f;  // 32 cells x 0.5 m
       XrCompositionLayerQuad floor = {XR_TYPE_COMPOSITION_LAYER_QUAD};
       floor.space = g_xr.baseSpace;
       floor.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -6458,6 +6481,18 @@ bool ParseArgs(int argc, char** argv) {
       if (!value(i, v) || !ParseFloatValue(v, g_cfg.gameDistance) ||
           g_cfg.gameDistance <= 0.005f) {
         Log("bad -game-distance value '%s'", v.c_str());
+        return false;
+      }
+    } else if (EqualsCI(arg, "-capture-gamma")) {
+      if (!value(i, v) || !ParseFloatValue(v, g_cfg.captureGamma) ||
+          g_cfg.captureGamma < 0.5f || g_cfg.captureGamma > 3.0f) {
+        Log("bad -capture-gamma value '%s'", v.c_str());
+        return false;
+      }
+    } else if (EqualsCI(arg, "-capture-scale")) {
+      if (!value(i, v) || !ParseFloatValue(v, g_cfg.captureScale) ||
+          g_cfg.captureScale < 0.3f || g_cfg.captureScale > 1.5f) {
+        Log("bad -capture-scale value '%s'", v.c_str());
         return false;
       }
     } else if (EqualsCI(arg, "-game-scale")) {
