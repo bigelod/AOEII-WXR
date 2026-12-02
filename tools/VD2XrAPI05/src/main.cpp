@@ -1,4 +1,4 @@
-#define _CRT_SECURE_NO_WARNINGS
+﻿#define _CRT_SECURE_NO_WARNINGS
 // VD2XrAPI05 - Virtual Desktop (VDXR) -> XrAPI 0.4 / 0.5 relay.
 //
 // Reads HMD and controller tracking through OpenXR from VDXR on the same PC,
@@ -77,6 +77,7 @@ using Microsoft::WRL::ComPtr;
 void PumpTrayMessages();
 void ShowTrayBalloon(const char* title, const char* text);
 void OpenMenuWindow();
+void ToggleMenuWindow();
 void StopMenuPanel();
 bool StartMenuPanel();
 bool UpdateMenuGdi();
@@ -169,7 +170,6 @@ struct Config {
   float screenDistance = 2.2f;  // flat desktop plane distance
   float gameDistance = 0.3f;   // head-locked game quad; 0.019 m clips black
   float screenFov = 58.0f;     // flat plane width in degrees
-  bool screenHeadlocked = false;
   std::string panelMode = "auto";  // auto | on | off
   std::string panelTitle;
   float panelDistance = 2.0f;   // further out, but 3x the size
@@ -182,7 +182,6 @@ struct Config {
   bool panelLayoutGiven = false;   // any -panel-* placement flag was passed
   bool screenLayoutGiven = false;  // -screen-distance/-screen-fov was passed
   bool panelFlip180 = false;       // roll the panel 180 deg (upside-down HMDs)
-  bool panelHeadlocked = false;
   bool focusPanel = false;
   bool listWindows = false;
   bool markers = true;
@@ -787,19 +786,27 @@ PresentLayer g_panelLayer;
 PresentLayer g_menuLayer;  // the mode/window menu, shown as a quad in VR
 PresentLayer g_cursorLayer;  // pointer sprite for the flat panels
 PresentLayer g_grabDotLayer;  // "remote grab hand" dot on a gripped surface
+PresentLayer g_grabFrameLayer;  // two-hand grab debug frame, one translucent quad
 PresentLayer g_markerLayer;
 PresentLayer g_laserLayer;
+bool g_showOutlines = true;   // white border baked around each captured image
+ComPtr<ID3D11ShaderResourceView> g_whiteSrv;
 bool g_markersEnabled = true;
 bool g_laserEnabled = true;
+// The picture frame drawn between the handles during a two-hand grab. It shows
+// the frame the panel is taking its rotation from, so a wrong basis is visible.
+bool g_showGrabFrame = true;
 
 struct PanelInteraction {
   bool dragging = false;
   int dragHand = -1;  // 0 left, 1 right; the hand that owns the drag
   XrVector3f localPoint = {};
   float distance = 0.0f;
-  bool triggerHeld = false;
-  bool rightHeld = false;
-  bool middleHeld = false;
+  // Which hand holds each mouse button down on this surface (left, right,
+  // middle), or -1. A hand that pressed keeps the button until it releases it,
+  // so the other trigger cannot take the pointer over mid-drag.
+  int held[3] = {-1, -1, -1};    // hand the click acts on (cursor/ownership)
+  int heldBy[3] = {-1, -1, -1};  // hand whose button is physically down
 
   XrQuaternionf startGripOrientation = IdentityPose().orientation;
   XrQuaternionf startPanelOrientation = IdentityPose().orientation;
@@ -815,7 +822,6 @@ struct PanelInteraction {
   XrVector3f startMid = {};
   XrPosef startPose = IdentityPose();
   XrExtent2Df startSize = {1.0f, 1.0f};
-  XrVector3f startLocalMid = {};
   XrVector3f startLeftLocal = {};
   XrVector3f startRightLocal = {};
   bool wasGrabbing = false;
@@ -833,11 +839,31 @@ PanelInteraction g_menuInteraction;
 // A hand that is holding a grab owns that surface until it releases the grip,
 // so a laser cannot pick up a second panel mid-grab.
 enum class GrabSurface { None, Panel, Plane, Menu };
+
+// The surface the pointer moved the PC mouse on. Exactly one layer gets a
+// cursor per frame, and its position inside that image is read back from the
+// real mouse position, so the drawn cursor is always exactly where a click
+// lands.
+GrabSurface g_cursorSurface = GrabSurface::None;
+
+std::string g_dumpFramePath;  // -dump-frame: write one composited frame as BMP
+bool g_dumpedFrame = false;
+ComPtr<ID3D11BlendState> g_bakeBlend;
 GrabSurface g_leftGrab = GrabSurface::None;
 GrabSurface g_rightGrab = GrabSurface::None;
 
 // Whichever hand last clicked owns the pointer until the other one clicks.
 int g_dominantHand = 1;  // 0 = left, 1 = right
+
+// The mouse buttons are owned by the hand that pressed them, across surfaces,
+// until that hand releases. Together with PanelInteraction::held this is what
+// stops a second trigger from stealing a drag that is already in progress.
+int g_mouseOwner[3] = {-1, -1, -1};  // 0 left, 1 right, -1 nobody
+
+// Set while a controller chord is being held. The chord's press must not also
+// click or grab, and it must stay swallowed until the buttons are released.
+bool g_gripChordLatched = false;
+bool g_triggerChordLatched = false;
 
 bool g_presentReady = false;
 bool g_presentSetupTried = false;
@@ -850,17 +876,18 @@ constexpr XrCompositionLayerFlags kAlphaLayerFlags =
     XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
     XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
 
-// Startup layout captured from a session the owner liked - the `panel:` and
-// `desktop:` lines in the log. Small desktop below, large VS Code panel above.
-// Any -panel-* / -screen-* placement flag replaces these with a computed one.
+// The built-in rig: two 16:9 panels of the same size, both 2.2 m away and facing
+// the owner straight ahead - the desktop on the bottom, VS Code on the top, with
+// a 0.1 m gap between them. Anything else is either a -panel-* / -screen-* flag
+// or the owner's saved layout in VD2XrAPI05.layout.
 constexpr XrPosef kDefaultPanelPose = {
-    {0.176f, 0.218f, -0.038f, 0.959f},   // orientation
-    {-1.553f, 2.146f, -3.578f}};         // position
-constexpr XrExtent2Df kDefaultPanelSize = {6.55f, 3.58f};
+    {0.0f, 0.0f, 0.0f, 1.0f},        // orientation: square to the view
+    {0.0f, 0.50f, -2.20f}};          // VS Code: upper half
+constexpr XrExtent2Df kDefaultPanelSize = {1.60f, 0.90f};
 constexpr XrPosef kDefaultPlanePose = {
-    {-0.041f, 0.146f, 0.015f, 0.988f},
-    {-0.414f, -0.204f, -0.980f}};
-constexpr XrExtent2Df kDefaultPlaneSize = {0.77f, 0.43f};
+    {0.0f, 0.0f, 0.0f, 1.0f},
+    {0.0f, -0.50f, -2.20f}};         // desktop: lower half
+constexpr XrExtent2Df kDefaultPlaneSize = {1.60f, 0.90f};
 
 // Two rig presets, both stored relative to the headset so they survive a
 // session: the flat desktop layout, and the immersive layout used in VR mode.
@@ -879,7 +906,6 @@ struct LayoutPresets {
 LayoutPresets g_savedLayout;
 bool g_savedLayoutApplied = false;
 bool g_manualCapture = false;  // tray picked a capture; do not auto-switch back
-bool g_forceFlat = false;      // tray picked Whole Desktop: keep it flat
 
 // Live presentation mode reported by the mod on 7278: 1 = VR, so the capture
 // is a face-locked quad; anything else (0 disabled, 2 screen, 3 screen+mouse)
@@ -1172,6 +1198,8 @@ bool CreateActionSpace(XrAction action, XrPath subaction, XrSpace& out) {
 }
 
 void DestroyLayerSwapchain(PresentLayer& layer);
+void LogCaptureGeometry();
+bool MainCaptureScreenRect(RECT& rect);
 
 void DestroySessionResources() {
   auto destroy = [](XrSpace& space) {
@@ -1200,6 +1228,7 @@ void DestroySessionResources() {
   DestroyLayerSwapchain(g_panelLayer);
   DestroyLayerSwapchain(g_markerLayer);
   DestroyLayerSwapchain(g_laserLayer);
+  DestroyLayerSwapchain(g_grabFrameLayer);
   g_xr.actionsAttached = false;
 }
 
@@ -1632,6 +1661,46 @@ float4 PSMain(VSOut i) : SV_Target {
     return false;
   }
 
+  // Straight-alpha blend for the baked cursor diagnostic: the sprite is drawn
+  // over the captured image, in the same picture as the Windows cursor.
+  D3D11_BLEND_DESC blendDesc = {};
+  blendDesc.RenderTarget[0].BlendEnable = TRUE;
+  blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+  blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+  blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+  blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+  blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+  blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+  blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+  g_xr.d3dDevice->CreateBlendState(&blendDesc, g_bakeBlend.GetAddressOf());
+
+  // 1x1 white, used for the panel outline baked around each capture.
+  {
+    const uint32_t white = 0xFFFFFFFFu;
+    D3D11_TEXTURE2D_DESC whiteDesc = {};
+    whiteDesc.Width = 1;
+    whiteDesc.Height = 1;
+    whiteDesc.MipLevels = 1;
+    whiteDesc.ArraySize = 1;
+    whiteDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    whiteDesc.SampleDesc.Count = 1;
+    whiteDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    whiteDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA whiteData = {};
+    whiteData.pSysMem = &white;
+    whiteData.SysMemPitch = sizeof(white);
+    ComPtr<ID3D11Texture2D> whiteTexture;
+    if (SUCCEEDED(g_xr.d3dDevice->CreateTexture2D(
+            &whiteDesc, &whiteData, whiteTexture.GetAddressOf()))) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC whiteSrv = {};
+      whiteSrv.Format = whiteDesc.Format;
+      whiteSrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      whiteSrv.Texture2D.MipLevels = 1;
+      g_xr.d3dDevice->CreateShaderResourceView(
+          whiteTexture.Get(), &whiteSrv, g_whiteSrv.GetAddressOf());
+    }
+  }
+
   g_blitReady = true;
   Log("present: blit pipeline ready");
   return true;
@@ -1642,35 +1711,38 @@ bool CreateMarkerTexture() {
   if (!g_xr.d3dDevice) return false;
 
   constexpr int size = 128;
-  std::vector<uint32_t> pixels(static_cast<size_t>(size) * size, 0);
+  // Two rows in one texture: the left hand's marker (red) on top, the right
+  // hand's (blue) below. Each quad picks its row with subImage.imageRect, so a
+  // screenshot shows which physical controller the relay treats as "left".
+  constexpr int height = size * 2;
+  std::vector<uint32_t> pixels(static_cast<size_t>(size) * height, 0);
 
-  auto set = [&](int x, int y, uint32_t color) {
-    if (x >= 0 && x < size && y >= 0 && y < size) {
-      pixels[static_cast<size_t>(y) * size + x] = color;
+  auto drawMarker = [&](int rowBase, uint32_t ringColour) {
+    auto set = [&](int x, int y, uint32_t color) {
+      if (x >= 0 && x < size && y >= 0 && y < size) {
+        pixels[static_cast<size_t>(rowBase + y) * size + x] = color;
+      }
+    };
+
+    // A plain filled circle in the hand's colour, with a thin white rim so it
+    // still reads over a same-coloured background.
+    for (int y = 0; y < size; ++y) {
+      for (int x = 0; x < size; ++x) {
+        const float dx = (x + 0.5f) / size * 2.0f - 1.0f;
+        const float dy = (y + 0.5f) / size * 2.0f - 1.0f;
+        const float r = std::sqrt(dx * dx + dy * dy);
+        if (r <= 0.78f) set(x, y, ringColour);
+        if (r > 0.78f && r < 0.86f) set(x, y, 0xFFFFFFFFu);
+      }
     }
   };
 
-  // White ring.
-  for (int y = 0; y < size; ++y) {
-    for (int x = 0; x < size; ++x) {
-      const float dx = (x + 0.5f) / size * 2.0f - 1.0f;
-      const float dy = (y + 0.5f) / size * 2.0f - 1.0f;
-      const float r = std::sqrt(dx * dx + dy * dy);
-      if (r > 0.55f && r < 0.78f) set(x, y, 0xFFFFFFFFu);
-    }
-  }
-
-  // Up arrow (local +Y), so the billboard shows which way is up.
-  for (int y = 30; y < 96; ++y) {
-    for (int x = 58; x < 70; ++x) set(x, y, 0xFFFFFFFFu);
-  }
-  for (int i = 0; i < 18; ++i) {
-    for (int x = 64 - i; x <= 64 + i; ++x) set(x, 30 + i, 0xFFFFFFFFu);
-  }
+  drawMarker(0, 0xFFFF0000u);   // BGRA red   - left hand
+  drawMarker(size, 0xFF0000FFu);  // BGRA blue  - right hand
 
   D3D11_TEXTURE2D_DESC desc = {};
   desc.Width = size;
-  desc.Height = size;
+  desc.Height = height;
   desc.MipLevels = 1;
   desc.ArraySize = 1;
   desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1788,6 +1860,7 @@ bool CreateCursorTexture() {
     Log("present: cursor SRV creation failed");
     return false;
   }
+
   return true;
 }
 
@@ -1865,22 +1938,91 @@ bool CreateGrabDotTexture() {
   return true;
 }
 
+// The two-hand grab debug frame. One quad with a bright border and a faint
+// fill: it shows the plane the panel is taking its rotation from without
+// hiding the window behind it, and it costs one composition layer instead of
+// the four an edge-only version needed (VDXR refused a 12-layer submission).
+bool CreateGrabFrameTexture() {
+  if (g_grabFrameLayer.staticSrv) return true;
+  if (!g_xr.d3dDevice) return false;
+
+  // 160x96 matches the quad's 5:3 aspect, so a texel is square in world space
+  // and the border is the same thickness on all four sides.
+  constexpr int width = 160;
+  constexpr int height = 96;
+  constexpr int border = 5;
+  std::vector<uint32_t> pixels(static_cast<size_t>(width) * height, 0);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const int edge = std::min(std::min(x, width - 1 - x),
+                                std::min(y, height - 1 - y));
+      // BGRA. The border is a saturated cyan so it reads over both a dark game
+      // and a bright document; the interior is the same hue at low alpha, so the
+      // window stays legible.
+      const uint32_t alpha = edge < border ? 240u : 30u;
+      const uint32_t red = edge < border ? 40u : 60u;
+      const uint32_t green = edge < border ? 200u : 180u;
+      const uint32_t blue = 255u;
+      pixels[static_cast<size_t>(y) * width + x] =
+          (alpha << 24) | (red << 16) | (green << 8) | blue;
+    }
+  }
+
+  D3D11_TEXTURE2D_DESC desc = {};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+  D3D11_SUBRESOURCE_DATA data = {};
+  data.pSysMem = pixels.data();
+  data.SysMemPitch = width * sizeof(uint32_t);
+
+  ComPtr<ID3D11Texture2D> texture;
+  if (FAILED(g_xr.d3dDevice->CreateTexture2D(&desc, &data,
+                                              texture.GetAddressOf()))) {
+    Log("present: grab frame texture creation failed");
+    return false;
+  }
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+  srvDesc.Format = desc.Format;
+  srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srvDesc.Texture2D.MipLevels = 1;
+  if (FAILED(g_xr.d3dDevice->CreateShaderResourceView(
+          texture.Get(), &srvDesc,
+          g_grabFrameLayer.staticSrv.GetAddressOf()))) {
+    Log("present: grab frame SRV creation failed");
+    return false;
+  }
+  return true;
+}
+
 bool CreateLaserTexture() {
   if (g_laserLayer.staticSrv) return true;
   if (!g_xr.d3dDevice) return false;
 
   constexpr int width = 16;
-  constexpr int height = 128;
+  // Two rows: left hand red, right hand blue, matching the controller markers.
+  constexpr int rowHeight = 128;
+  constexpr int height = rowHeight * 2;
   std::vector<uint32_t> pixels(static_cast<size_t>(width) * height, 0);
 
   for (int y = 0; y < height; ++y) {
+    const bool isLeft = y < rowHeight;
     for (int x = 0; x < width; ++x) {
       const float dx = std::fabs((x + 0.5f) - width * 0.5f) / (width * 0.5f);
       const float alpha = std::clamp(1.0f - dx * 1.4f, 0.0f, 1.0f);
       const uint32_t a = static_cast<uint32_t>(alpha * 255.0f);
-      // BGRA cyan: B=255, G=255, R=0.
+      const uint32_t red = isLeft ? 255u : 90u;
+      const uint32_t green = isLeft ? 70u : 150u;
+      const uint32_t blue = isLeft ? 70u : 255u;
       pixels[static_cast<size_t>(y) * width + x] =
-          (a << 24) | (255u << 8) | 255u;
+          (a << 24) | (red << 16) | (green << 8) | blue;
     }
   }
 
@@ -1916,6 +2058,109 @@ bool CreateLaserTexture() {
   }
 
   return true;
+}
+
+// Composite the pointer into the layer's image, at the PC mouse position mapped
+// into the rect that layer was captured from. This is the only cursor drawn per
+// frame, and because it is placed from the mouse itself it always coincides with
+// where a click lands.
+bool LayerCursorUv(const PresentLayer& layer, HWND window, bool menuClient,
+                   XrVector2f& uv) {
+  (void)layer;
+  RECT area = {};
+  POINT origin = {0, 0};
+  if (!window) {
+    if (!MainCaptureScreenRect(area)) return false;
+    origin = {area.left, area.top};
+  } else if (menuClient) {
+    if (!GetClientRect(window, &area)) return false;
+    if (!ClientToScreen(window, &origin)) return false;
+  } else {
+    if (!GetWindowRect(window, &area)) return false;
+    origin = {area.left, area.top};
+  }
+
+  const int width = area.right - area.left;
+  const int height = area.bottom - area.top;
+  if (width <= 0 || height <= 0) return false;
+
+  POINT cursor = {};
+  if (!GetCursorPos(&cursor)) return false;
+  if (cursor.x < origin.x || cursor.y < origin.y) return false;
+  if (cursor.x >= origin.x + width || cursor.y >= origin.y + height) {
+    return false;
+  }
+
+  uv.x = static_cast<float>(cursor.x - origin.x) / width;
+  uv.y = static_cast<float>(cursor.y - origin.y) / height;
+  return true;
+}
+
+void DrawCursorIntoLayer(const PresentLayer& layer, uint32_t imageIndex,
+                         const XrVector2f& uv) {
+  if (!g_blitReady || !g_bakeBlend || !g_cursorLayer.staticSrv) return;
+  if (imageIndex >= layer.rtvs.size() || !layer.rtvs[imageIndex]) return;
+  ID3D11DeviceContext* context = g_xr.d3dContext.Get();
+  if (!context) return;
+
+  // 32 px at the capture's own pixel scale, so the panel's 1.5x supersample
+  // keeps it the same apparent size as on the desktop.
+  float scale = 1.0f;
+  if (layer.capture.width > 0) {
+    scale = static_cast<float>(layer.width) /
+            static_cast<float>(layer.capture.width);
+  }
+  const float size = std::clamp(32.0f * scale, 16.0f, 128.0f);
+
+  // The texture's arrow tip is at texel (4, 2) of 32; put it on the pixel.
+  D3D11_VIEWPORT viewport = {};
+  viewport.TopLeftX = uv.x * layer.width - size * (4.0f / 32.0f);
+  viewport.TopLeftY = uv.y * layer.height - size * (2.0f / 32.0f);
+  viewport.Width = size;
+  viewport.Height = size;
+  viewport.MaxDepth = 1.0f;
+
+  context->RSSetViewports(1, &viewport);
+  context->OMSetBlendState(g_bakeBlend.Get(), nullptr, 0xffffffff);
+  ID3D11ShaderResourceView* srv = g_cursorLayer.staticSrv.Get();
+  context->PSSetShaderResources(0, 1, &srv);
+  context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context->Draw(3, 0);
+  ID3D11ShaderResourceView* nullSrv = nullptr;
+  context->PSSetShaderResources(0, 1, &nullSrv);
+  context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+}
+
+// A white border baked into the captured image, so the edge of a panel is
+// visible against a dark background and its true size is obvious. Four thin
+// viewports of a 1x1 white texture: no extra composition layers.
+void DrawOutlineIntoLayer(const PresentLayer& layer, uint32_t imageIndex,
+                          float thickness) {
+  if (!g_blitReady || !g_whiteSrv || !g_xr.d3dContext) return;
+  if (imageIndex >= layer.rtvs.size() || !layer.rtvs[imageIndex]) return;
+
+  ID3D11DeviceContext* context = g_xr.d3dContext.Get();
+  ID3D11ShaderResourceView* srv = g_whiteSrv.Get();
+  context->PSSetShaderResources(0, 1, &srv);
+
+  const float w = static_cast<float>(layer.width);
+  const float h = static_cast<float>(layer.height);
+  const float t = std::max(1.0f, thickness);
+
+  const D3D11_VIEWPORT edges[4] = {
+      {0.0f, 0.0f, w, t, 0.0f, 1.0f},          // top
+      {0.0f, h - t, w, t, 0.0f, 1.0f},         // bottom
+      {0.0f, 0.0f, t, h, 0.0f, 1.0f},          // left
+      {w - t, 0.0f, t, h, 0.0f, 1.0f},         // right
+  };
+  for (const D3D11_VIEWPORT& edge : edges) {
+    D3D11_VIEWPORT viewport = edge;
+    context->RSSetViewports(1, &viewport);
+    context->Draw(3, 0);
+  }
+
+  ID3D11ShaderResourceView* nullSrv = nullptr;
+  context->PSSetShaderResources(0, 1, &nullSrv);
 }
 
 void BlitLayer(PresentLayer& layer, uint32_t imageIndex) {
@@ -1955,7 +2200,86 @@ void BlitLayer(PresentLayer& layer, uint32_t imageIndex) {
   }
 }
 
-bool AcquireBlitRelease(PresentLayer& layer) {
+// 32-bit BMP, bottom-up rows, BGRA (the swapchain format is B8G8R8A8).
+bool WriteBmp32(const char* path, const uint8_t* pixels, int width, int height,
+                int pitch) {
+  if (width <= 0 || height <= 0) return false;
+  FILE* file = nullptr;
+  if (fopen_s(&file, path, "wb") != 0 || !file) return false;
+
+  const uint32_t rowBytes = static_cast<uint32_t>(width) * 4u;
+  const uint32_t offset = 54;
+  const uint32_t fileBytes = offset + rowBytes * static_cast<uint32_t>(height);
+  const uint32_t infoSize = 40;
+  const int32_t w = width;
+  const int32_t h = height;
+  const uint16_t planes = 1;
+  const uint16_t bits = 32;
+
+  uint8_t header[54] = {};
+  header[0] = 'B';
+  header[1] = 'M';
+  std::memcpy(header + 2, &fileBytes, 4);
+  std::memcpy(header + 10, &offset, 4);
+  std::memcpy(header + 14, &infoSize, 4);
+  std::memcpy(header + 18, &w, 4);
+  std::memcpy(header + 22, &h, 4);
+  std::memcpy(header + 26, &planes, 2);
+  std::memcpy(header + 28, &bits, 2);
+  std::fwrite(header, 1, sizeof(header), file);
+
+  std::vector<uint8_t> row(rowBytes);
+  for (int y = height - 1; y >= 0; --y) {
+    std::memcpy(row.data(), pixels + static_cast<size_t>(y) * pitch, rowBytes);
+    std::fwrite(row.data(), 1, rowBytes, file);
+  }
+  std::fclose(file);
+  return true;
+}
+
+// Diagnostic: write the composited image, cursor included, so the placement can
+// be measured instead of described.
+bool DumpLayerImage(PresentLayer& layer, uint32_t imageIndex, const char* path) {
+  if (!g_xr.d3dDevice || !g_xr.d3dContext) return false;
+  if (imageIndex >= layer.images.size()) return false;
+  ID3D11Texture2D* source = layer.images[imageIndex].texture;
+  if (!source) return false;
+
+  D3D11_TEXTURE2D_DESC desc = {};
+  source->GetDesc(&desc);
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.MiscFlags = 0;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.SampleDesc.Count = 1;
+  desc.SampleDesc.Quality = 0;
+
+  ComPtr<ID3D11Texture2D> staging;
+  if (FAILED(g_xr.d3dDevice->CreateTexture2D(&desc, nullptr,
+                                              staging.GetAddressOf()))) {
+    return false;
+  }
+  g_xr.d3dContext->CopyResource(staging.Get(), source);
+
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  if (FAILED(g_xr.d3dContext->Map(staging.Get(), 0, D3D11_MAP_READ, 0,
+                                  &mapped))) {
+    return false;
+  }
+  const bool ok =
+      WriteBmp32(path, static_cast<const uint8_t*>(mapped.pData),
+                 static_cast<int>(desc.Width), static_cast<int>(desc.Height),
+                 static_cast<int>(mapped.RowPitch));
+  g_xr.d3dContext->Unmap(staging.Get(), 0);
+  if (ok) Log("dump: wrote %s (%ux%u)", path, desc.Width, desc.Height);
+  return ok;
+}
+
+bool AcquireBlitRelease(PresentLayer& layer, GrabSurface cursorSurface =
+                                                GrabSurface::None,
+                        bool outline = false) {
   if (!layer.active || layer.swapchain == XR_NULL_HANDLE) return false;
 
   uint32_t imageIndex = 0;
@@ -1971,6 +2295,40 @@ bool AcquireBlitRelease(PresentLayer& layer) {
   const XrResult waitResult = xrWaitSwapchainImage(layer.swapchain, &wait);
 
   BlitLayer(layer, imageIndex);
+
+  if (outline && g_showOutlines) {
+    // Two pixels at the capture's own scale, so it stays visible supersampled.
+    float scale = 1.0f;
+    if (layer.capture.width > 0) {
+      scale = static_cast<float>(layer.width) /
+              static_cast<float>(layer.capture.width);
+    }
+    DrawOutlineIntoLayer(layer, imageIndex, 2.0f * std::max(1.0f, scale));
+  }
+
+  // One cursor per frame: only the surface the pointer is on gets one, and its
+  // position comes from the real PC mouse position inside that capture.
+  if (cursorSurface != GrabSurface::None && cursorSurface == g_cursorSurface) {
+    const bool menu = cursorSurface == GrabSurface::Menu;
+    HWND window = menu ? g_menuHwnd
+                       : (cursorSurface == GrabSurface::Panel ? g_panelHwnd
+                                                              : nullptr);
+    XrVector2f uv = {};
+    if (LayerCursorUv(layer, window, menu, uv)) {
+      DrawCursorIntoLayer(layer, imageIndex, uv);
+      if (!g_dumpedFrame && !g_dumpFramePath.empty()) {
+        POINT cursor = {};
+        GetCursorPos(&cursor);
+        Log("dump: cursor screen (%ld,%ld) uv=(%.4f,%.4f) layer %ux%u -> px "
+            "(%d,%d)",
+            cursor.x, cursor.y, uv.x, uv.y, layer.width, layer.height,
+            static_cast<int>(uv.x * layer.width),
+            static_cast<int>(uv.y * layer.height));
+        g_dumpedFrame =
+            DumpLayerImage(layer, imageIndex, g_dumpFramePath.c_str());
+      }
+    }
+  }
 
   XrSwapchainImageReleaseInfo release = {
       XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -2092,7 +2450,7 @@ bool SetupPresentation() {
 
     if (g_panelHwnd) {
       if (wxr::StartWindowCapture(g_panelLayer.capture, g_panelHwnd,
-                                  g_xr.d3dDevice, true, error)) {
+                                  g_xr.d3dDevice, false, error)) {
         g_panelLayer.isPanel = true;
         Log("present: panel window \"%s\"",
             wxr::WindowTitle(g_panelHwnd).c_str());
@@ -2158,26 +2516,29 @@ bool CreatePresentationSwapchains() {
   if (g_markersEnabled) {
     if (!CreateMarkerTexture()) {
       g_markersEnabled = false;
-    } else if (!CreateLayerSwapchain(g_markerLayer, 128, 128)) {
+    } else if (!CreateLayerSwapchain(g_markerLayer, 128, 256)) {
       Log("present: marker swapchain failed; markers disabled");
       g_markersEnabled = false;
     }
 
     if (!CreateLaserTexture()) {
       g_laserEnabled = false;
-    } else if (!CreateLayerSwapchain(g_laserLayer, 16, 128)) {
+    } else if (!CreateLayerSwapchain(g_laserLayer, 16, 256)) {
       Log("present: laser swapchain failed; laser disabled");
       g_laserEnabled = false;
     }
 
-    if (CreateCursorTexture()) {
-      if (!CreateLayerSwapchain(g_cursorLayer, 32, 32)) {
-        Log("present: cursor swapchain failed");
-      }
-    }
+    // The cursor is composited into the captured image, not a layer: it needs a
+    // texture, not a swapchain.
+    CreateCursorTexture();
     if (CreateGrabDotTexture()) {
       if (!CreateLayerSwapchain(g_grabDotLayer, 64, 64)) {
         Log("present: grab dot swapchain failed");
+      }
+    }
+    if (CreateGrabFrameTexture()) {
+      if (!CreateLayerSwapchain(g_grabFrameLayer, 160, 96)) {
+        Log("present: grab frame swapchain failed");
       }
     }
   } else {
@@ -2185,6 +2546,7 @@ bool CreatePresentationSwapchains() {
   }
 
   UpdatePresentationLayout();
+  LogCaptureGeometry();
   return true;
 }
 
@@ -2241,22 +2603,6 @@ void UpdatePresentationLayout() {
 // Saved layout (default rig placement)
 // ---------------------------------------------------------------------------
 
-XrPosef ComposePose(const XrPosef& parent, const XrPosef& child) {
-  XrPosef out;
-  out.orientation = QuatMul(parent.orientation, child.orientation);
-  NormalizeQuat(out.orientation);
-  out.position = VecAdd(parent.position,
-                        QuatRotate(parent.orientation, child.position));
-  return out;
-}
-
-XrPosef InvertPose(const XrPosef& pose) {
-  XrPosef out;
-  out.orientation = QuatConjugate(pose.orientation);
-  out.position = VecScale(QuatRotate(out.orientation, pose.position), -1.0f);
-  return out;
-}
-
 std::string LayoutFilePath() {
   char path[MAX_PATH] = {};
   const DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
@@ -2265,13 +2611,6 @@ std::string LayoutFilePath() {
   if (slash != std::string::npos) file.resize(slash + 1);
   file += "VD2XrAPI05.layout";
   return file;
-}
-
-XrPosef ToAnchor(const XrPosef& world, const XrPosef& anchor) {
-  return ComposePose(InvertPose(anchor), world);
-}
-XrPosef FromAnchor(const XrPosef& relative, const XrPosef& anchor) {
-  return ComposePose(anchor, relative);
 }
 
 bool SaveLayout(const char* path, const LayoutPresets& layout) {
@@ -2580,7 +2919,7 @@ void TryReopenPanel() {
 
   std::string error;
   if (!wxr::StartWindowCapture(g_panelLayer.capture, found, g_xr.d3dDevice,
-                               true, error)) {
+                               false, error)) {
     lastFailedHwnd = found;
     lastFailedMs = now;
     RateLimitedLog("present: panel reopen failed: %s", error.c_str());
@@ -2635,13 +2974,6 @@ void PollPresentationCaptures() {
   }
 }
 
-void SendMouseButton(bool down) {
-  INPUT input = {};
-  input.type = INPUT_MOUSE;
-  input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-  SendInput(1, &input, sizeof(INPUT));
-}
-
 // 1 = right, 2 = middle, anything else = left.
 void SendMouseButtonEx(bool down, int button) {
   INPUT input = {};
@@ -2670,6 +3002,50 @@ void SendWheelFromStick(float dy) {
   input.mi.dwFlags = MOUSEEVENTF_WHEEL;
   input.mi.mouseData = static_cast<DWORD>(dy > 0.0f ? WHEEL_DELTA : -WHEEL_DELTA);
   SendInput(1, &input, sizeof(INPUT));
+}
+
+// Everything the click mapping depends on, so a reported offset can be checked
+// against numbers instead of a screenshot. Verbose only; logged when the
+// captures are (re)built.
+void LogCaptureGeometry() {
+  if (!g_cfg.verbose) return;
+
+  auto rectOf = [](HWND hwnd, RECT& out) { return GetWindowRect(hwnd, &out) != 0; };
+  auto logRect = [](const char* what, const RECT& r) {
+    Log("cursor map: %s = %ldx%ld at (%ld,%ld)", what, r.right - r.left,
+        r.bottom - r.top, r.left, r.top);
+  };
+
+  if (g_panelHwnd) {
+    RECT window = {};
+    RECT client = {};
+    if (rectOf(g_panelHwnd, window)) logRect("panel window", window);
+    if (GetClientRect(g_panelHwnd, &client)) {
+      logRect("panel client", client);
+    }
+    Log("cursor map: panel uses the window rect (WGC); capture %ux%u",
+        g_panelLayer.capture.width, g_panelLayer.capture.height);
+  }
+  if (g_mainLayer.capture.isWindow && g_mainLayer.capture.hwnd) {
+    RECT window = {};
+    if (rectOf(g_mainLayer.capture.hwnd, window)) logRect("game window", window);
+    Log("cursor map: game uses the window rect; capture %ux%u",
+        g_mainLayer.capture.width, g_mainLayer.capture.height);
+  } else {
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (g_mainLayer.capture.monitor &&
+        GetMonitorInfo(g_mainLayer.capture.monitor, &info)) {
+      logRect("desktop monitor", info.rcMonitor);
+    }
+    Log("cursor map: desktop uses the monitor rect; capture %ux%u",
+        g_mainLayer.capture.width, g_mainLayer.capture.height);
+  }
+  if (g_menuHwnd) {
+    RECT client = {};
+    if (GetClientRect(g_menuHwnd, &client)) logRect("menu client", client);
+    Log("cursor map: menu uses the client rect (PrintWindow)");
+  }
 }
 
 bool MainCaptureScreenRect(RECT& rect) {
@@ -2751,19 +3127,32 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
   const bool leftAllowed = (hands & 1u) != 0;
   const bool rightAllowed = (hands & 2u) != 0;
 
+  // A hand that is gripping is manipulating a surface. None of its trigger,
+  // buttons or thumbstick deflection may reach the PC until it lets go; grip +
+  // stick still pushes and pulls the surface further down.
+  const bool leftUsable = !frame.left.squeezeClick;
+  const bool rightUsable = !frame.right.squeezeClick;
+
   auto screenPoint = [&](const XrVector2f& uv, POINT& out) {
     RECT rect = {};
     if (window) {
-      // The capture is the client area, so the cursor must be mapped to it -
-      // GetWindowRect would shift every click down by the caption height.
-      RECT client = {};
-      if (!GetClientRect(window, &client)) return false;
+      // Map the UV onto the rectangle that was actually captured. The menu is
+      // PrintWindow client-only; every other window capture is Windows Graphics
+      // Capture, which captures the whole window including its frame, so using
+      // the client rect there shifts every click by the caption and border.
+      RECT area = {};
       POINT origin = {0, 0};
-      if (!ClientToScreen(window, &origin)) return false;
+      if (window && window == g_menuHwnd) {
+        if (!GetClientRect(window, &area)) return false;
+        if (!ClientToScreen(window, &origin)) return false;
+      } else {
+        if (!GetWindowRect(window, &area)) return false;
+        origin = {area.left, area.top};
+      }
       out.x = origin.x +
-              static_cast<LONG>(uv.x * (client.right - client.left));
+              static_cast<LONG>(uv.x * (area.right - area.left));
       out.y = origin.y +
-              static_cast<LONG>(uv.y * (client.bottom - client.top));
+              static_cast<LONG>(uv.y * (area.bottom - area.top));
       return true;
     }
     if (!useCaptureRect || !MainCaptureScreenRect(rect)) return false;
@@ -2793,72 +3182,115 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       hitFor(frame.right, rightHit, rightLocal, rightUv, rightDistance);
   const bool anyHit = leftHitPanel || rightHitPanel;
 
-  // Hover moves the real cursor onto the surface, in pointer mode only. The
-  // dominant hand drives it when it is on a surface, otherwise the other hand.
-  // The cursor is frozen for the double-click window after a click: hand jitter
-  // between the two presses otherwise moves it out of the double-click box and
-  // Windows never reports a double-click.
+  // Hover moves the real cursor onto the surface, in pointer mode only. A hand
+  // that holds a mouse button owns the pointer: nothing moves the cursor out
+  // from under a drag. Otherwise the dominant hand drives it when it is on a
+  // surface, and the other hand only when the dominant one is not. The cursor
+  // is frozen for the double-click window after a click: hand jitter between
+  // the two presses otherwise moves it out of the double-click box and Windows
+  // never reports a double-click.
   const uint64_t clickNowMs = GetTickCount64();
-  const bool clickHeld =
-      state.triggerHeld || state.rightHeld || state.middleHeld;
+  bool clickHeld = false;
+  int clickOwnerHand = -1;
+  for (int which = 0; which < 3; ++which) {
+    if (state.held[which] >= 0) {
+      clickHeld = true;
+      if (clickOwnerHand < 0) clickOwnerHand = state.held[which];
+    }
+  }
   const bool inClickWindow =
       !clickHeld && state.lastClickMs != 0 &&
       clickNowMs - state.lastClickMs <
           static_cast<uint64_t>(GetDoubleClickTime());
-  if (pointerMode && !inClickWindow) {
-    const bool useLeft = g_dominantHand == 0
-                             ? leftHitPanel
-                             : (!rightHitPanel && leftHitPanel);
+
+  int pointerHand = clickOwnerHand >= 0 ? clickOwnerHand : g_dominantHand;
+  const bool pointerHits = pointerHand == 0 ? leftHitPanel : rightHitPanel;
+
+  // Dominance: the dominant hand owns the mouse and keeps it when lasers cross a
+  // surface edge. Only an explicit action from a hand takes it - a trigger,
+  // A/B, X/Y, or a stick scroll - and never while a button is held, so a drag
+  // cannot be stolen mid-way.
+  const bool anyButtonDown =
+      g_mouseOwner[0] >= 0 || g_mouseOwner[1] >= 0 || g_mouseOwner[2] >= 0;
+  if (!anyButtonDown && !clickOwnerHand) {
+    const bool leftActs = leftUsable && (frame.left.triggerClick ||
+                                         frame.left.xClick || frame.left.yClick);
+    const bool rightActs = rightUsable && (frame.right.triggerClick ||
+                                           frame.right.aClick ||
+                                           frame.right.bClick);
+    if (leftActs && !rightActs) g_dominantHand = 0;
+    if (rightActs && !leftActs) g_dominantHand = 1;
+  }
+
+  if (pointerMode && !inClickWindow && pointerHand >= 0 && pointerHits) {
     POINT point = {};
-    if (useLeft && leftHitPanel) {
-      if (screenPoint(leftUv, point)) SetCursorPos(point.x, point.y);
-    } else if (rightHitPanel) {
-      if (screenPoint(rightUv, point)) SetCursorPos(point.x, point.y);
+    const XrVector2f& uv = pointerHand == 0 ? leftUv : rightUv;
+    if (screenPoint(uv, point)) {
+      SetCursorPos(point.x, point.y);
+      g_cursorSurface = surface;  // this layer draws the cursor this frame
+      if (g_cfg.verbose) {
+        // Once a second: the surface, the hand, the UV, the pixel we asked for
+        // and the pixel Windows reports. A mismatch here is the mapping or the
+        // process DPI context; a match means the image and the pixel disagree.
+        static uint64_t lastCurs = 0;
+        const uint64_t now = GetTickCount64();
+        if (now - lastCurs >= 1000) {
+          lastCurs = now;
+          POINT actual = {};
+          GetCursorPos(&actual);
+          VLog("cursor: %s hand %s uv=(%.3f, %.3f) set=(%ld, %ld) now=(%ld, %ld)",
+               name, pointerHand == 0 ? "left" : "right", uv.x, uv.y, point.x,
+               point.y, actual.x, actual.y);
+        }
+      }
     }
   }
 
-  // Read every hand's buttons, not just the dominant one: otherwise the other
-  // hand can never take the pointer over. When both press in the same frame the
-  // dominant hand wins.
-  auto pressHand = [&](bool leftPressed, bool rightPressed) {
-    if (leftPressed && rightPressed) return g_dominantHand;
-    if (leftPressed) return 0;
-    if (rightPressed) return 1;
+  // Which hand's laser a press acts on: the pressing hand, which the dominance
+  // rule above has just made dominant. If that laser is not on this surface
+  // there is nothing to click - a press in mid-air does not click through the
+  // other hand.
+  auto pressedHand = [&](bool leftPressed, bool rightPressed) {
+    const bool leftCan = leftPressed && leftHitPanel;
+    const bool rightCan = rightPressed && rightHitPanel;
+    if (leftCan && rightCan) return g_dominantHand;
+    if (leftCan) return 0;
+    if (rightCan) return 1;
     return -1;
   };
-
-  // The mouse follows the hand that is pointing: the dominant hand if its laser
-  // is on a surface, otherwise the other hand. Clicking with either trigger
-  // clicks at that hand's laser, and that hand becomes dominant.
-  const bool dominantIsLeft = g_dominantHand == 0;
-  const bool dominantHits = dominantIsLeft ? leftHitPanel : rightHitPanel;
-  const bool otherHits = dominantIsLeft ? rightHitPanel : leftHitPanel;
-  const bool pointerIsLeft = dominantHits ? dominantIsLeft : !dominantIsLeft;
-  const bool pointerHits = dominantHits || otherHits;
-
-  if (pointerMode && !inClickWindow && pointerHits) {
-    POINT point = {};
-    const XrVector2f& uv = pointerIsLeft ? leftUv : rightUv;
-    if (screenPoint(uv, point)) SetCursorPos(point.x, point.y);
-  }
-
-  const bool anyTrigger = frame.left.triggerClick || frame.right.triggerClick;
-  const bool anyRightButton = frame.left.xClick || frame.right.aClick;
-  const bool anyMiddleButton = frame.left.yClick || frame.right.bClick;
-
+  const bool clickMode = pointerMode && !g_triggerChordLatched;
   const int triggerHand =
-      (pointerMode && pointerHits && anyTrigger) ? (pointerIsLeft ? 0 : 1) : -1;
-  const int rightHandPress = (pointerMode && pointerHits && anyRightButton)
-                                 ? (pointerIsLeft ? 0 : 1)
-                                 : -1;
-  const int middleHandPress = (pointerMode && pointerHits && anyMiddleButton)
-                                  ? (pointerIsLeft ? 0 : 1)
-                                  : -1;
+      clickMode ? pressedHand(frame.left.triggerClick && leftUsable &&
+                                  leftHitPanel,
+                              frame.right.triggerClick && rightUsable &&
+                                  rightHitPanel)
+                : -1;
+  const int rightHandPress =
+      clickMode ? pressedHand(frame.left.xClick && leftUsable && leftHitPanel,
+                              frame.right.aClick && rightUsable && rightHitPanel)
+                : -1;
+  const int middleHandPress =
+      clickMode ? pressedHand(frame.left.yClick && leftUsable && leftHitPanel,
+                              frame.right.bClick && rightUsable && rightHitPanel)
+                : -1;
 
-  if (pointerMode && (frame.left.triggerClick || frame.right.triggerClick) &&
+  if (clickMode && ((frame.left.triggerClick && leftUsable) ||
+                    (frame.right.triggerClick && rightUsable)) &&
       triggerHand < 0) {
     RateLimitedLog("click: trigger seen but not routed (%s mask=%u L=%d R=%d)",
                    name, hands, leftHitPanel ? 1 : 0, rightHitPanel ? 1 : 0);
+  }
+
+  if (g_cfg.verbose &&
+      (frame.left.triggerClick || frame.right.triggerClick) && clickMode) {
+    RateLimitedLog(
+        "clickdbg %s: trig L=%d R=%d usable %d/%d hit %d/%d hand=%d held "
+        "%d,%d,%d mode=%d",
+        name, frame.left.triggerClick ? 1 : 0,
+        frame.right.triggerClick ? 1 : 0, leftUsable ? 1 : 0,
+        rightUsable ? 1 : 0, leftHitPanel ? 1 : 0, rightHitPanel ? 1 : 0,
+        triggerHand, state.held[0], state.held[1], state.held[2],
+        pointerMode ? 1 : 0);
   }
 
   auto claim = [&](int hand) {
@@ -2867,31 +3299,74 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
     POINT point = {};
     if (screenPoint(hand == 0 ? leftUv : rightUv, point)) {
       SetCursorPos(point.x, point.y);
+      g_cursorSurface = surface;
     }
   };
 
-  // One click at a time across every hand and surface. The newest press takes
-  // the mouse; an older button that is still held is ignored until released.
-  const int surfaceId = static_cast<int>(surface);
-  struct ClickButton {
-    bool pressed;
-    bool* held;
-    int which;
-    int hand;
+  // Still pressing button `which` with hand `hand`? Release is decided from the
+  // hand's own button level, not from this surface's routing mask, so a hand
+  // that drifts off the surface still releases what it was holding.
+  auto stillPressing = [&](int which, int hand) {
+    if (hand < 0) return false;
+    const HandFrame& h = hand == 0 ? frame.left : frame.right;
+    if (!h.tracked) return false;
+    if (!(hand == 0 ? leftHitPanel : rightHitPanel)) return false;
+    switch (which) {
+      case 0: return h.triggerClick;
+      case 1: return hand == 0 ? h.xClick : h.aClick;
+      default: return hand == 0 ? h.yClick : h.bClick;
+    }
   };
-  ClickButton buttons[3] = {
-      {triggerHand >= 0, &state.triggerHeld, 0, triggerHand},
-      {rightHandPress >= 0, &state.rightHeld, 1, rightHandPress},
-      {middleHandPress >= 0, &state.middleHeld, 2, middleHandPress},
+
+  // The hand whose button is physically down for this button this frame, or -1.
+  // It is what a press or release is measured against; the hand the click acts
+  // on may be the other one when that is the hand on the surface.
+  auto pressingSource = [&](int which) {
+    auto down = [&](const HandFrame& h) {
+      if (!h.tracked) return false;
+      switch (which) {
+        case 0: return h.triggerClick;
+        case 1: return h.xClick || h.aClick;
+        default: return h.yClick || h.bClick;
+      }
+    };
+    if (down(frame.left)) return 0;
+    if (down(frame.right)) return 1;
+    return -1;
+  };
+
+  struct ClickButton {
+    int which;
+    int hand;  // the hand the click acts on this frame, or -1
+  };
+  const ClickButton buttons[3] = {
+      {0, triggerHand},
+      {1, rightHandPress},
+      {2, middleHandPress},
   };
 
   for (const ClickButton& b : buttons) {
-    if (b.pressed && !*b.held) {
-      *b.held = true;
+    int& held = state.held[b.which];
+    int& heldBy = state.heldBy[b.which];
+    if (b.hand >= 0 && g_cfg.verbose) {
+      VLog("press %s: which=%d hand=%d held=%d owner=%d", name, b.which,
+           b.hand, held, g_mouseOwner[b.which]);
+    }
+    if (b.hand >= 0 && held < 0) {
+      // A button already down belongs to the hand that pressed it: the other
+      // trigger must not take the drag over.
+      if (g_mouseOwner[b.which] >= 0 && g_mouseOwner[b.which] != b.hand) {
+        RateLimitedLog("click: button %d held by the other hand", b.which);
+        continue;
+      }
+      held = b.hand;
+      heldBy = pressingSource(b.which);
+      if (heldBy < 0) heldBy = b.hand;
+      if (!window || window != g_menuHwnd) g_mouseOwner[b.which] = b.hand;
 
       // Our own menu window: click the control directly instead of relying on
       // the OS mouse reaching a window that is not foreground.
-      if (window == g_menuHwnd) {
+      if (window && window == g_menuHwnd) {
         if (b.which == 0) {
           const XrVector2f& uv = b.hand == 0 ? leftUv : rightUv;
           ClickMenuControlAt(uv.x, uv.y);
@@ -2900,37 +3375,59 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
         continue;
       }
 
-      SendMouseButtonEx(true, b.which);
-      if (window == nullptr) {
-        Log("click: desktop button %d", b.which);
-      }
+      // Put the cursor on THIS hand's laser before pressing. SendInput clicks at
+      // the current cursor position, so pressing first would send the click to
+      // wherever the hover pointer happened to be - which is the whole "the
+      // other hand is clicking" and "the click misses the arrow" report.
       if (b.which == 0) {
-        state.lastClickMs = GetTickCount64();  // double-click window
         if (inClickWindow) {
+          // Second click of a double-click: keep the cursor exactly where the
+          // first one was, or jitter moves it out of the double-click box.
           g_dominantHand = b.hand;
         } else {
           claim(b.hand);
         }
-        if (window && IsIconic(window)) {
-          ShowWindow(window, SW_RESTORE);
-          SetForegroundWindow(window);
-        }
+        state.lastClickMs = GetTickCount64();
       } else {
         claim(b.hand);
       }
-    } else if (!b.pressed && *b.held) {
-      if (window != g_menuHwnd) SendMouseButtonEx(false, b.which);
-      *b.held = false;
+
+      SendMouseButtonEx(true, b.which);
+      if (window == nullptr) {
+        Log("click: desktop button %d hand %s", b.which,
+            b.hand == 0 ? "left" : "right");
+      }
+      if (g_cfg.verbose) {
+        POINT clicked = {};
+        const XrVector2f& uv = b.hand == 0 ? leftUv : rightUv;
+        if (screenPoint(uv, clicked)) {
+          Log("click: %s button %d hand %s uv=(%.3f, %.3f) at (%ld, %ld)",
+              name, b.which, b.hand == 0 ? "left" : "right", uv.x, uv.y,
+              clicked.x, clicked.y);
+        }
+      }
+      if (b.which == 0 && window && IsIconic(window)) {
+        ShowWindow(window, SW_RESTORE);
+        SetForegroundWindow(window);
+      }
+    } else if (held >= 0 &&
+               !stillPressing(b.which, heldBy < 0 ? held : heldBy)) {
+      if (!window || window != g_menuHwnd) SendMouseButtonEx(false, b.which);
+      if (g_mouseOwner[b.which] == held) g_mouseOwner[b.which] = -1;
+      held = -1;
+      heldBy = -1;
     }
   }
 
   // Grabs and clicks need the hand to be actually in use; hovering does not.
+  // A held chord (grips + stick clicks) must not also start a grab: the owner
+  // asked for the chord press to do nothing else until the grips are released.
   const bool leftGripRaw = HandEngaged(frame.left) && frame.left.tracked &&
                            frame.left.squeezeClick;
   const bool rightGripRaw = HandEngaged(frame.right) && frame.right.tracked &&
                             frame.right.squeezeClick;
-  const bool leftGrip = leftAllowed && leftGripRaw;
-  const bool rightGrip = rightAllowed && rightGripRaw;
+  const bool leftGrip = leftAllowed && leftGripRaw && !g_gripChordLatched;
+  const bool rightGrip = rightAllowed && rightGripRaw && !g_gripChordLatched;
 
   // Only a hand that is not already holding something else may grab here.
   const bool leftFree = g_leftGrab == GrabSurface::None || g_leftGrab == surface;
@@ -3140,26 +3637,32 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       }
     } else if (anyHit && pointerMode) {
       // Not gripping and nothing is clicking: the stick is the scroll wheel for
-      // the window under the laser, read from the hand that owns the pointer.
-      const float dy = g_dominantHand == 0 ? frame.left.stick[1]
-                                           : frame.right.stick[1];
-      SendWheelFromStick(dy);
+      // the window under the laser. A deliberate scroll from one hand also takes
+      // the pointer, per the dominance rule.
+      const float leftY = frame.left.stick[1];
+      const float rightY = frame.right.stick[1];
+      const bool leftScroll = leftUsable && std::fabs(leftY) > 0.5f;
+      const bool rightScroll = rightUsable && std::fabs(rightY) > 0.5f;
+      int scrollHand = g_dominantHand;
+      if (leftScroll && !rightScroll) scrollHand = 0;
+      if (rightScroll && !leftScroll) scrollHand = 1;
+      if (!anyButtonDown) g_dominantHand = scrollHand;
+      SendWheelFromStick(scrollHand == 0 ? leftY : rightY);
     }
   }
 
-  if (!frame.right.tracked) {
-    if (state.triggerHeld) {
-      SendMouseButtonEx(false, 0);
-      state.triggerHeld = false;
-    }
-    if (state.rightHeld) {
-      SendMouseButtonEx(false, 1);
-      state.rightHeld = false;
-    }
-    if (state.middleHeld) {
-      SendMouseButtonEx(false, 2);
-      state.middleHeld = false;
-    }
+  // A hand that drops out releases only the buttons it owns. Releasing every
+  // button here would also cancel a drag the other hand still holds.
+  for (int which = 0; which < 3; ++which) {
+    const int hand = state.heldBy[which] >= 0 ? state.heldBy[which]
+                                              : state.held[which];
+    if (hand < 0) continue;
+    const HandFrame& h = hand == 0 ? frame.left : frame.right;
+    if (h.tracked) continue;
+    if (!window || window != g_menuHwnd) SendMouseButtonEx(false, which);
+    if (g_mouseOwner[which] == hand) g_mouseOwner[which] = -1;
+    state.held[which] = -1;
+    state.heldBy[which] = -1;
   }
   if (!frame.left.tracked && !frame.right.tracked) {
     state.dragging = false;
@@ -3221,37 +3724,84 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
 
 enum class GSurface { None, Menu, Panel, Plane };
 
-// The surface a hand's laser is on, by priority rather than distance: the menu
-// wins even if the desktop plane is physically closer, then VS Code, then the
-// desktop. A laser can only interact with the one surface it resolves to.
-GSurface NearestSurface(const HandFrame& hand, float& distance) {
-  distance = 0.0f;
-  XrVector3f point = {};
-  XrVector3f local = {};
-  XrVector2f uv = {};
+// Hover sweep counters, per hand: how many times each laser has entered a
+// surface. Useful because "the laser was over the desktop" is otherwise a
+// memory, not a measurement.
+GSurface g_lastRoute[2] = {GSurface::None, GSurface::None};
+unsigned g_hoverEnters[2] = {0, 0};
 
-  auto hits = [&](const XrPosef& pose, const XrExtent2Df& size) {
+// The surface a hand's laser is on. Priority decides between surfaces that are
+// actually visible (menu, then panel, then desktop), but a hit only counts when
+// nothing else is nearer along the same ray: a panel behind the desktop plane is
+// not on screen there, so it must not capture the click. In practice the nearer
+// surface is the visible one, and priority settles near-ties.
+GSurface NearestSurface(const HandFrame& hand, float& distance,
+                        const char* name) {
+  distance = 0.0f;
+  constexpr float kOcclusionEpsilon = 0.001f;  // 1 mm
+
+  auto hitDistance = [&](const PresentLayer& layer) {
+    XrVector3f point = {};
+    XrVector3f local = {};
+    XrVector2f uv = {};
     float d = 0.0f;
-    return IntersectPanel(hand.aim, pose, size, point, uv, local, d);
+    if (!layer.active) return -1.0f;
+    if (!IntersectPanel(hand.aim, layer.pose, layer.size, point, uv, local, d)) {
+      return -1.0f;
+    }
+    return d;
   };
 
-  if (g_menuLayer.active && hits(g_menuLayer.pose, g_menuLayer.size)) {
-    return GSurface::Menu;
-  }
-  if (g_panelLayer.active && hits(g_panelLayer.pose, g_panelLayer.size)) {
-    return GSurface::Panel;
-  }
-  if (!ModFaceLocked() && g_mainLayer.active &&
-      hits(g_mainLayer.pose, g_mainLayer.size)) {
-    return GSurface::Plane;
-  }
-  return GSurface::None;
-}
+  const float menuD = hitDistance(g_menuLayer);
+  const float panelD = hitDistance(g_panelLayer);
+  const float planeD = ModFaceLocked() ? -1.0f : hitDistance(g_mainLayer);
 
-void UpdatePanelInteraction(const FrameData& frame, unsigned hands) {
+  auto visible = [&](float d) {
+    if (d < 0.0f) return false;
+    if (menuD >= 0.0f && menuD < d - kOcclusionEpsilon) return false;
+    if (panelD >= 0.0f && panelD < d - kOcclusionEpsilon) return false;
+    if (planeD >= 0.0f && planeD < d - kOcclusionEpsilon) return false;
+    return true;
+  };
+
+  GSurface result = GSurface::None;
+  if (visible(menuD)) {
+    distance = menuD;
+    result = GSurface::Menu;
+  } else if (visible(panelD)) {
+    distance = panelD;
+    result = GSurface::Panel;
+  } else if (visible(planeD)) {
+    distance = planeD;
+    result = GSurface::Plane;
+  }
+
+  // Verbose, once a second per hand: what each surface offers, and what won.
+  // A "no clicks dispatched" report is answered by these three numbers.
+  if (g_cfg.verbose) {
+    static uint64_t lastRouteLog[2] = {0, 0};
+    const int side = (name && name[0] == 'r') ? 1 : 0;
+    const uint64_t now = GetTickCount64();
+    if (now - lastRouteLog[side] >= 1000) {
+      lastRouteLog[side] = now;
+      VLog("route %s: menu=%.2f panel=%.2f plane=%.2f -> %s", name, menuD,
+           panelD, planeD,
+           result == GSurface::Menu
+               ? "menu"
+               : (result == GSurface::Panel
+                      ? "panel"
+                      : (result == GSurface::Plane ? "plane" : "none")));
+    }
+  }
+
+  return result;
+}void UpdatePanelInteraction(const FrameData& frame, unsigned hands) {
   if (!g_panelHwnd || !IsWindow(g_panelHwnd) || !g_panelLayer.active) return;
-  if (hands == 0 && !g_panelInteraction.triggerHeld &&
-      !g_panelInteraction.rightHeld && !g_panelInteraction.middleHeld) {
+  const PanelInteraction& state = g_panelInteraction;
+  // An active grab must keep being updated even with no hand routed here, or a
+  // grab that ended off-surface can never clear and masks every other surface.
+  if (hands == 0 && state.held[0] < 0 && state.held[1] < 0 &&
+      state.held[2] < 0 && !state.dragging && !state.twoHand) {
     return;
   }
 
@@ -3264,8 +3814,9 @@ void UpdatePanelInteraction(const FrameData& frame, unsigned hands) {
 // view is a display only: nothing clicks into a game that is not expecting it.
 void UpdatePlanePointer(const FrameData& frame, unsigned hands) {
   if (ModFaceLocked() || !g_mainLayer.active) return;
-  if (hands == 0 && !g_planeInteraction.triggerHeld &&
-      !g_planeInteraction.rightHeld && !g_planeInteraction.middleHeld) {
+  const PanelInteraction& state = g_planeInteraction;
+  if (hands == 0 && state.held[0] < 0 && state.held[1] < 0 &&
+      state.held[2] < 0 && !state.dragging && !state.twoHand) {
     return;
   }
 
@@ -3348,7 +3899,8 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     quads.push_back(quad);
   }
 
-  if (!faceLocked && g_mainLayer.active && AcquireBlitRelease(g_mainLayer)) {
+  if (!faceLocked && g_mainLayer.active &&
+      AcquireBlitRelease(g_mainLayer, GrabSurface::Plane, true)) {
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad.space = g_xr.baseSpace;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -3364,7 +3916,8 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     if (quads.size() < 14) AddBackFace(quads, quad);
   }
 
-  if (g_panelLayer.active && AcquireBlitRelease(g_panelLayer)) {
+  if (g_panelLayer.active &&
+      AcquireBlitRelease(g_panelLayer, GrabSurface::Panel, true)) {
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad.space = g_xr.baseSpace;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -3382,7 +3935,7 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
 
   // The menu window is a captured panel too, so it can be scaled up and read
   // in the headset instead of on the desktop.
-  if (g_menuLayer.active && AcquireBlitRelease(g_menuLayer)) {
+  if (g_menuLayer.active && AcquireBlitRelease(g_menuLayer, GrabSurface::Menu, true)) {
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad.space = g_xr.baseSpace;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -3398,105 +3951,10 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     if (quads.size() < 14) AddBackFace(quads, quad);
   }
 
-  // Nearest surface under a hand: panel, menu, or the flat plane.
-  auto surfaceHit = [&](const HandFrame& hand, XrVector3f& point,
-                        XrVector3f& normal, float& distance) -> bool {
-    bool found = false;
-    distance = 1e9f;
-    auto consider = [&](const XrPosef& planePose, const XrExtent2Df& planeSize) {
-      XrVector3f h = {};
-      XrVector3f l = {};
-      XrVector2f uv = {};
-      float d = 0.0f;
-      if (IntersectPanel(hand.aim, planePose, planeSize, h, uv, l, d) &&
-          d < distance) {
-        distance = d;
-        point = h;
-        normal = QuatRotate(planePose.orientation, {0.0f, 0.0f, 1.0f});
-        found = true;
-      }
-    };
-    if (g_panelLayer.active) consider(g_panelLayer.pose, g_panelLayer.size);
-    if (g_menuLayer.active) consider(g_menuLayer.pose, g_menuLayer.size);
-    if (!faceLocked && g_mainLayer.active) {
-      consider(g_mainLayer.pose, g_mainLayer.size);
-    }
-    return found;
-  };
-
-  // A drawn cursor: the Windows one is not in the capture, so the flat panels
-  // get their own. It follows the dominant hand, or the other one if the
-  // dominant hand is not on a surface.
-  if (!faceLocked && g_cursorLayer.active) {
-    const HandFrame& dominant =
-        g_dominantHand == 0 ? frame.left : frame.right;
-    const HandFrame& other = g_dominantHand == 0 ? frame.right : frame.left;
-
-    XrVector3f point = {};
-    XrVector3f normal = {0.0f, 0.0f, 1.0f};
-    float distance = 0.0f;
-    bool found = false;
-
-    // While a surface is being dragged the cursor sits exactly on the grab
-    // point so it coincides with the sphere.
-    const XrPosef* dragPose = nullptr;
-    const XrVector3f* dragLocal = nullptr;
-    if (g_panelInteraction.dragging) {
-      dragPose = &g_panelLayer.pose;
-      dragLocal = &g_panelInteraction.localPoint;
-    } else if (g_planeInteraction.dragging) {
-      dragPose = &g_mainLayer.pose;
-      dragLocal = &g_planeInteraction.localPoint;
-    } else if (g_menuInteraction.dragging) {
-      dragPose = &g_menuLayer.pose;
-      dragLocal = &g_menuInteraction.localPoint;
-    }
-
-    if (dragPose && dragLocal) {
-      point = VecAdd(dragPose->position,
-                     QuatRotate(dragPose->orientation, *dragLocal));
-      normal = QuatRotate(dragPose->orientation, {0.0f, 0.0f, 1.0f});
-      distance = VecLength(VecSub(point, frame.hmd.position));
-      found = true;
-    } else {
-      found = dominant.tracked && surfaceHit(dominant, point, normal,
-                                             distance);
-      if (!found && other.tracked) {
-        found = surfaceHit(other, point, normal, distance);
-      }
-    }
-
-    if (found && AcquireBlitRelease(g_cursorLayer)) {
-      const float size = std::clamp(distance * 0.022f, 0.008f, 0.30f);
-      // Sit on the surface, a few millimetres off it on the viewer's side.
-      const XrVector3f toEye = VecSub(frame.hmd.position, point);
-      const float side = VecDot(normal, toEye) >= 0.0f ? 1.0f : -1.0f;
-      XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-      quad.space = g_xr.baseSpace;
-      quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-      quad.layerFlags = kAlphaLayerFlags;
-      quad.subImage.swapchain = g_cursorLayer.swapchain;
-      quad.subImage.imageRect.offset = {0, 0};
-      quad.subImage.imageRect.extent = {32, 32};
-      quad.subImage.imageArrayIndex = 0;
-      quad.pose.position = VecAdd(point, VecScale(normal, side * 0.003f));
-      quad.pose.orientation =
-          LookAtQuat(quad.pose.position, frame.hmd.position);
-      quad.size = {size, size};
-      quads.push_back(quad);
-    }
-  }
 
   // Soft spheres where hands are gripping: the "remote grab hand" touching a
   // surface. One per hand in a two-hand grab, one at the grab point otherwise.
   if (g_grabDotLayer.active) {
-    auto projectOnto = [](const XrPosef& planePose, const XrVector3f& point) {
-      const XrVector3f normal =
-          QuatRotate(planePose.orientation, {0.0f, 0.0f, 1.0f});
-      const float distance = VecDot(VecSub(point, planePose.position), normal);
-      return VecSub(point, VecScale(normal, distance));
-    };
-
     auto addDotAt = [&](const XrPosef& planePose, const XrVector3f& anchor) {
       const XrVector3f normal =
           QuatRotate(planePose.orientation, {0.0f, 0.0f, 1.0f});
@@ -3548,17 +4006,18 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
 
   if (g_markersEnabled && g_markerLayer.active &&
       AcquireBlitRelease(g_markerLayer)) {
-    auto addMarker = [&](const HandFrame& hand) {
+    auto addMarker = [&](const HandFrame& hand, bool isLeft) {
       if (!hand.tracked) return;
       XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
       quad.space = g_xr.baseSpace;
       quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
       quad.layerFlags = kAlphaLayerFlags;
       quad.subImage.swapchain = g_markerLayer.swapchain;
-      quad.subImage.imageRect.offset = {0, 0};
+      // Top row red = left hand, bottom row blue = right hand.
+      const int32_t half = static_cast<int32_t>(g_markerLayer.height / 2);
+      quad.subImage.imageRect.offset = {0, isLeft ? 0 : half};
       quad.subImage.imageRect.extent = {
-          static_cast<int32_t>(g_markerLayer.width),
-          static_cast<int32_t>(g_markerLayer.height)};
+          static_cast<int32_t>(g_markerLayer.width), half};
       quad.subImage.imageArrayIndex = 0;
       quad.pose.position = hand.aim.position;
       quad.pose.orientation =
@@ -3566,13 +4025,13 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
       quad.size = {0.05f, 0.05f};
       quads.push_back(quad);
     };
-    addMarker(frame.left);
-    addMarker(frame.right);
+    addMarker(frame.left, true);
+    addMarker(frame.right, false);
   }
 
   if (g_markersEnabled && g_laserEnabled && g_laserLayer.active &&
       AcquireBlitRelease(g_laserLayer)) {
-    auto addLaser = [&](const HandFrame& hand, bool gripping) {
+    auto addLaser = [&](const HandFrame& hand, bool gripping, bool isLeft) {
       if (!hand.tracked) return;
       // While a hand is holding a surface the grab sphere replaces its laser.
       if (gripping) return;
@@ -3632,10 +4091,11 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
       quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
       quad.layerFlags = kAlphaLayerFlags;
       quad.subImage.swapchain = g_laserLayer.swapchain;
-      quad.subImage.imageRect.offset = {0, 0};
+      // Top row red = left hand, bottom row blue = right hand.
+      const int32_t half = static_cast<int32_t>(g_laserLayer.height / 2);
+      quad.subImage.imageRect.offset = {0, isLeft ? 0 : half};
       quad.subImage.imageRect.extent = {
-          static_cast<int32_t>(g_laserLayer.width),
-          static_cast<int32_t>(g_laserLayer.height)};
+          static_cast<int32_t>(g_laserLayer.width), half};
       quad.subImage.imageArrayIndex = 0;
       quad.pose.position = center;
       quad.pose.orientation = QuatFromBasis(x, rayDir, z);
@@ -3649,67 +4109,59 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
         (frame.left.squeezeClick || frame.left.squeezeValue > 0.5f) &&
         (frame.right.squeezeClick || frame.right.squeezeValue > 0.5f);
     if (!bothGripsHeld) {
-      addLaser(frame.left, frame.left.squeezeClick);
-      addLaser(frame.right, frame.right.squeezeClick);
+      addLaser(frame.left, frame.left.squeezeClick, true);
+      addLaser(frame.right, frame.right.squeezeClick, false);
     }
   }
 
-  // Debug: a picture frame held between the hands - width spans the hands, it
-  // faces along the hand line's frame, so rotation is visually obvious. Four
-  // thin quads form the frame.
-  if (g_laserEnabled && g_laserLayer.active && quads.size() <= 9 &&
+  // Debug: a translucent frame held between the hands - width spans the hands,
+  // it faces along the hand line's frame, so rotation is visually obvious. One
+  // quad, not the four an edge-only version needed: the interior fill shows the
+  // plane the panel is rotated by and the window behind it stays readable.
+  // Menu toggle, on by default.
+  if (g_showGrabFrame && g_grabFrameLayer.active && quads.size() <= 9 &&
       (g_panelInteraction.twoHand || g_planeInteraction.twoHand ||
-       g_menuInteraction.twoHand)) {
+       g_menuInteraction.twoHand) &&
+      AcquireBlitRelease(g_grabFrameLayer)) {
     const XrVector3f mid = VecScale(
         VecAdd(frame.left.aim.position, frame.right.aim.position), 0.5f);
     const float span =
         VecLength(VecSub(frame.right.aim.position, frame.left.aim.position));
-    const XrQuaternionf frameQuat = QuatFromHands(
+    XrQuaternionf frameQuat = QuatFromHands(
         frame.left.aim.position, frame.right.aim.position,
         frame.left.aim.orientation, frame.right.aim.orientation);
 
-    const float halfW = std::max(span, 0.05f) * 0.5f;
-    const float halfH = halfW * 0.6f;
-
-    const XrVector3f localCorners[4] = {{-halfW, -halfH, 0.0f},
-                                        {halfW, -halfH, 0.0f},
-                                        {halfW, halfH, 0.0f},
-                                        {-halfW, halfH, 0.0f}};
-    XrVector3f corners[4];
-    for (int i = 0; i < 4; ++i) {
-      corners[i] = VecAdd(mid, QuatRotate(frameQuat, localCorners[i]));
+    // A quad is only visible from its +Z side, and the hand frame's +Z points
+    // away from the owner, so turn it to the eye. The texture is symmetric, so
+    // the half turn costs nothing visually.
+    const XrVector3f normal = QuatRotate(frameQuat, {0.0f, 0.0f, 1.0f});
+    if (VecDot(normal, VecSub(frame.hmd.position, mid)) < 0.0f) {
+      frameQuat = QuatMul(frameQuat, YawQuat(kPi));
+      NormalizeQuat(frameQuat);
     }
 
-    for (int i = 0; i < 4; ++i) {
-      const XrVector3f a = corners[i];
-      const XrVector3f b = corners[(i + 1) % 4];
-      const XrVector3f dir = VecSub(b, a);
-      const float length = VecLength(dir);
-      if (length <= 1e-3f) continue;
-      const XrVector3f axis = VecNormalize(dir);
-      const XrVector3f centre = VecScale(VecAdd(a, b), 0.5f);
-      XrVector3f view = VecNormalize(VecSub(frame.hmd.position, centre));
-      XrVector3f z =
-          VecNormalize(VecSub(view, VecScale(axis, VecDot(view, axis))));
-      if (VecLength(z) < 1e-4f) z = {0.0f, 0.0f, 1.0f};
-      const XrVector3f x = VecNormalize(VecCross(axis, z));
+    // A centimetre toward the eye, so it never sits inside the surface it is
+    // describing.
+    const XrVector3f toEye = VecSub(frame.hmd.position, mid);
+    const XrVector3f offset =
+        VecLength(toEye) > 1e-3f ? VecScale(VecNormalize(toEye), 0.01f)
+                                 : XrVector3f{0.0f, 0.0f, 0.0f};
 
-      if (!AcquireBlitRelease(g_laserLayer)) break;
-      XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-      quad.space = g_xr.baseSpace;
-      quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-      quad.layerFlags = kAlphaLayerFlags;
-      quad.subImage.swapchain = g_laserLayer.swapchain;
-      quad.subImage.imageRect.offset = {0, 0};
-      quad.subImage.imageRect.extent = {
-          static_cast<int32_t>(g_laserLayer.width),
-          static_cast<int32_t>(g_laserLayer.height)};
-      quad.subImage.imageArrayIndex = 0;
-      quad.pose.position = centre;
-      quad.pose.orientation = QuatFromBasis(x, axis, z);
-      quad.size = {0.006f, length};
-      quads.push_back(quad);
-    }
+    const float width = std::max(span, 0.05f);
+    XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad.space = g_xr.baseSpace;
+    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad.layerFlags = kAlphaLayerFlags;
+    quad.subImage.swapchain = g_grabFrameLayer.swapchain;
+    quad.subImage.imageRect.offset = {0, 0};
+    quad.subImage.imageRect.extent = {
+        static_cast<int32_t>(g_grabFrameLayer.width),
+        static_cast<int32_t>(g_grabFrameLayer.height)};
+    quad.subImage.imageArrayIndex = 0;
+    quad.pose.position = VecAdd(mid, offset);
+    quad.pose.orientation = frameQuat;
+    quad.size = {width, width * 0.6f};
+    quads.push_back(quad);
   }
 
   std::vector<const XrCompositionLayerBaseHeader*> layers;
@@ -5231,6 +5683,84 @@ void MainLoop() {
       RequestRecenter(frame);
     }
 
+    // Verbose: one line whenever any raw button changes, per hand. If pressing
+    // the physical right trigger shows up under "L", the bindings are crossed
+    // and it is not a pointer-logic problem at all.
+    if (g_cfg.verbose) {
+      static bool prev[2][8] = {};
+      const bool now[2][8] = {
+          {frame.left.triggerClick, frame.left.squeezeClick,
+           frame.left.stickClick, frame.left.menuClick, frame.left.xClick,
+           frame.left.yClick, frame.left.aClick, frame.left.bClick},
+          {frame.right.triggerClick, frame.right.squeezeClick,
+           frame.right.stickClick, frame.right.menuClick, frame.right.xClick,
+           frame.right.yClick, frame.right.aClick, frame.right.bClick}};
+      bool changed = false;
+      for (int hand = 0; hand < 2; ++hand) {
+        for (int i = 0; i < 8; ++i) changed |= now[hand][i] != prev[hand][i];
+      }
+      if (changed) {
+        Log("buttons: L trig=%d grip=%d stick=%d menu=%d x=%d y=%d | "
+            "R trig=%d grip=%d stick=%d a=%d b=%d",
+            now[0][0], now[0][1], now[0][2], now[0][3], now[0][4], now[0][5],
+            now[1][0], now[1][1], now[1][2], now[1][6], now[1][7]);
+        std::memcpy(prev, now, sizeof(now));
+      }
+    }
+
+    // Controller chords run before any surface sees the input, so the press
+    // that fires a chord cannot also click or start a grab, and the latch lasts
+    // until the buttons are released.
+    //   grips:    L+R grip + L+R stick click  -> toggle VR mode
+    //   triggers: L+R trigger + L+R stick click, flat mode -> open/close menu
+    {
+      const uint64_t now = GetTickCount64();
+      const bool bothHands = frame.left.tracked && frame.right.tracked;
+      const bool bothSticks =
+          frame.left.stickClick && frame.right.stickClick;
+
+      static bool gripArmed = true;
+      const bool gripChord =
+          bothHands && bothSticks && frame.left.squeezeClick &&
+          frame.right.squeezeClick;
+      if (gripChord) {
+        g_gripChordLatched = true;
+        if (gripArmed) {
+          gripArmed = false;
+          Log("chord: VR toggle (grips + stick clicks)");
+          SetVrMode(!g_vrMode);
+          ShowTrayBalloon("VD2XrAPI05",
+                          g_vrMode ? "VR mode: face-locked"
+                                   : "VR mode: flat desktop");
+        }
+      } else {
+        gripArmed = true;
+        if (!(frame.left.squeezeClick || frame.right.squeezeClick)) {
+          g_gripChordLatched = false;
+        }
+      }
+
+      static bool triggerArmed = true;
+      const bool triggerChord =
+          !g_vrMode && bothHands && bothSticks && frame.left.triggerClick &&
+          frame.right.triggerClick && !frame.left.squeezeClick &&
+          !frame.right.squeezeClick;
+      if (triggerChord) {
+        g_triggerChordLatched = true;
+        if (triggerArmed) {
+          triggerArmed = false;
+          Log("chord: menu toggle (triggers + stick clicks)");
+          ToggleMenuWindow();
+        }
+      } else {
+        triggerArmed = true;
+        if (!(frame.left.triggerClick || frame.right.triggerClick)) {
+          g_triggerChordLatched = false;
+        }
+      }
+      (void)now;
+    }
+
     if (g_cfg.present) {
       // Capture polling (and any swapchain rebuild it triggers) runs before the
       // frame begins: touching swapchains between xrBeginFrame and xrEndFrame
@@ -5245,23 +5775,51 @@ void MainLoop() {
       unsigned menuHands = 0;
       unsigned panelHands = 0;
       unsigned planeHands = 0;
-      auto routeHand = [&](const HandFrame& hand, unsigned bit) {
+      auto routeHand = [&](const HandFrame& hand, unsigned bit,
+                           const char* handName, int index) {
         if (!hand.tracked) return;
         float distance = 0.0f;
-        switch (NearestSurface(hand, distance)) {
+        const GSurface surface = NearestSurface(hand, distance, handName);
+        if (surface != g_lastRoute[index]) {
+          g_lastRoute[index] = surface;
+          if (surface != GSurface::None) {
+            ++g_hoverEnters[index];
+            Log("hover: %s laser entered the %s (count %u)", handName,
+                surface == GSurface::Menu
+                    ? "menu"
+                    : (surface == GSurface::Panel ? "panel" : "desktop"),
+                g_hoverEnters[index]);
+          }
+        }
+        switch (surface) {
           case GSurface::Menu: menuHands |= bit; break;
           case GSurface::Panel: panelHands |= bit; break;
           case GSurface::Plane: planeHands |= bit; break;
           default: break;
         }
       };
-      routeHand(frame.left, 1u);
-      routeHand(frame.right, 2u);
+      routeHand(frame.left, 1u, "left", 0);
+      routeHand(frame.right, 2u, "right", 1);
 
       // A surface that is already being grabbed owns its hands outright: the
       // ray no longer decides where they belong, and no other surface may see
-      // them until the grab ends.
-      auto forceGrab = [&](const PanelInteraction& state, unsigned& mask) {
+      // them until the grab ends. The grab only owns them while the grip that
+      // started it is still down, so a grab that ends off-surface cannot keep
+      // masking the other surfaces for ever.
+      auto forceGrab = [&](PanelInteraction& state, unsigned& mask) {
+        auto gripDown = [&](int hand) {
+          if (hand < 0) return false;
+          const HandFrame& h = hand == 0 ? frame.left : frame.right;
+          return h.tracked && h.squeezeClick;
+        };
+        if (state.twoHand && !(gripDown(0) && gripDown(1))) {
+          state.twoHand = false;
+        }
+        if (state.dragging && !gripDown(state.dragHand)) {
+          state.dragging = false;
+          state.dragHand = -1;
+        }
+
         unsigned forced = 0;
         if (state.twoHand) {
           forced = 3u;
@@ -5296,19 +5854,8 @@ void MainLoop() {
       }
     }
 
-    // Toggle VR from either mode: both grips + both thumbstick clicks.
-    {
-      static bool chordArmed = true;
-      const bool chord = frame.left.tracked && frame.right.tracked &&
-                         frame.left.squeezeClick && frame.right.squeezeClick &&
-                         frame.left.stickClick && frame.right.stickClick;
-      if (!chord) {
-        chordArmed = true;
-      } else if (chordArmed) {
-        chordArmed = false;
-        SetVrMode(!g_vrMode);
-      }
-    }
+    // Toggle VR from either mode: both grips + both thumbstick clicks, handled
+    // above with the other chords.
     g_profile.frameUs += UsSince(mark);
     mark = std::chrono::steady_clock::now();
 
@@ -5428,8 +5975,12 @@ void PrintUsage() {
       "                       Default is ON for VDXR/Quest 3 hand poses.\n"
       "  -low-cpu             Sleep away most of xrWaitFrame's busy wait. Lower\n"
       "                       CPU, slightly less fresh poses; off by default.\n"
-      "  -no-markers          Hide the controller marker billboards.\n"
+      "  -no-markers          Hide the controllers' markers, lasers, cursor\n"
+      "                       and grab spheres.\n"
       "  -log PATH            Also write the console log to PATH.\n"
+      "  -dump-frame PATH     Write the first composited frame that has the\n"
+      "                       cursor in it as a 32-bit BMP, then continue.\n"
+      "  -no-outlines         Do not draw the white border around each panel.\n"
       "  -flags-before-suffix  Put the 0.5 flags before the 9-float suffix.\n"
       "                       Compatibility with the literal brief/older parsers;\n"
       "                       the default matches the runtime (suffix, then flags).\n"
@@ -5639,6 +6190,11 @@ bool ParseArgs(int argc, char** argv) {
     } else if (EqualsCI(arg, "-log")) {
       if (!value(i, v)) return false;
       g_cfg.logPath = v;
+    } else if (EqualsCI(arg, "-no-outlines")) {
+      g_showOutlines = false;
+    } else if (EqualsCI(arg, "-dump-frame")) {
+      if (!value(i, v)) return false;
+      g_dumpFramePath = v;
     } else if (EqualsCI(arg, "-no-hand-flip-z")) {
       g_cfg.flipHandZ = false;
     } else if (EqualsCI(arg, "-hand-flip-z")) {
@@ -6043,7 +6599,6 @@ constexpr int kTrayCmdWindowBase = 2000;
 
 HWND g_trayHwnd = nullptr;
 HICON g_trayIcon = nullptr;
-std::vector<HWND> g_trayWindows;
 
 std::string TrayTitle(HWND hwnd) {
   std::string title = wxr::WindowTitle(hwnd);
@@ -6065,7 +6620,6 @@ bool SwitchMainCapture(HWND hwnd) {
   // a freeze in the headset.
   if (hwnd == g_gameHwnd && g_mainLayer.active) {
     g_manualCapture = true;
-    g_forceFlat = hwnd == nullptr;
     Log("tray: already showing %s (no change)",
         hwnd ? wxr::WindowTitle(hwnd).c_str() : "the whole desktop");
     return true;
@@ -6099,7 +6653,6 @@ bool SwitchMainCapture(HWND hwnd) {
   g_gameIsMonitor = hwnd == nullptr;
   g_mainLayer.isProjection = hwnd != nullptr;
   g_manualCapture = true;  // the owner chose this; stop auto-switching
-  g_forceFlat = hwnd == nullptr;  // an explicit desktop pick stays flat
   UpdatePresentationLayout();
   Log("tray: now showing %s",
       hwnd ? wxr::WindowTitle(hwnd).c_str() : "the whole desktop");
@@ -6131,6 +6684,7 @@ constexpr int kMenuConfirmNoId = 208;
 constexpr int kMenuDebugId = 209;
 constexpr int kMenuFlipId = 213;
 constexpr int kMenuCloseMenuId = 214;
+constexpr int kMenuGrabFrameId = 215;
 
 // Dark menu colours: a light list makes the selected row hard to see.
 constexpr COLORREF kMenuDark = RGB(28, 30, 34);
@@ -6144,7 +6698,6 @@ HWND g_menuVr = nullptr;
 HWND g_menuRadioDesktop = nullptr;
 HWND g_menuRadioWindow = nullptr;
 HWND g_menuApply = nullptr;
-HWND g_menuExit = nullptr;
 HWND g_menuReset = nullptr;
 HWND g_menuSave = nullptr;
 HWND g_menuConfirmText = nullptr;
@@ -6301,6 +6854,10 @@ void RefreshMenuControls() {
     SendMessageW(flip, BM_SETCHECK,
                  g_cfg.panelFlip180 ? BST_CHECKED : BST_UNCHECKED, 0);
   }
+  if (HWND frame = GetDlgItem(g_menuHwnd, kMenuGrabFrameId)) {
+    SendMessageW(frame, BM_SETCHECK,
+                 g_showGrabFrame ? BST_CHECKED : BST_UNCHECKED, 0);
+  }
 
   const bool windowMode = g_gameHwnd != nullptr && IsWindow(g_gameHwnd);
   SendMessageW(g_menuRadioDesktop, BM_SETCHECK,
@@ -6339,6 +6896,10 @@ void ApplyMenuChanges() {
     g_cfg.panelFlip180 =
         SendMessageW(flip, BM_GETCHECK, 0, 0) == BST_CHECKED;
   }
+  if (HWND frame = GetDlgItem(g_menuHwnd, kMenuGrabFrameId)) {
+    g_showGrabFrame =
+        SendMessageW(frame, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  }
   if (HWND debug = GetDlgItem(g_menuHwnd, kMenuDebugId)) {
     g_debugWindow =
         SendMessageW(debug, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -6362,9 +6923,10 @@ void ApplyMenuChanges() {
   SetVrMode(wantVr);
 
   SetMenuDirty(false);
-  Log("menu: applied (VR %s, %s, flip %s, debug %s)",
+  Log("menu: applied (VR %s, %s, flip %s, debug %s, grab frame %s)",
       g_vrMode ? "on" : "off", windowMode ? "one window" : "whole desktop",
-      g_cfg.panelFlip180 ? "on" : "off", g_debugWindow ? "on" : "off");
+      g_cfg.panelFlip180 ? "on" : "off", g_debugWindow ? "on" : "off",
+      g_showGrabFrame ? "on" : "off");
 }
 
 void ShowMenuConfirm(bool exitConfirm) {
@@ -6401,6 +6963,9 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam,
           if (code == BN_CLICKED) SetMenuDirty(true);
           return 0;
         case kMenuFlipId:
+          if (code == BN_CLICKED) SetMenuDirty(true);
+          return 0;
+        case kMenuGrabFrameId:
           if (code == BN_CLICKED) SetMenuDirty(true);
           return 0;
         case kMenuDesktopId:
@@ -6573,21 +7138,26 @@ void CreateMenuWindow() {
                 g_menuHwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuFlipId)),
                 instance, nullptr);
+  CreateWindowW(L"BUTTON", L"Show grab debug frame",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 14, 62, 290, 24,
+                g_menuHwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuGrabFrameId)),
+                instance, nullptr);
   CreateWindowW(L"STATIC",
-                L"Toggle VR mode: L + R grip and thumbstick click at the same "
-                L"time",
+                L"VR mode: L+R grip + stick click    "
+                L"Menu: L+R trigger + stick click",
                 WS_CHILD | WS_VISIBLE, 14, 36, 540, 22, g_menuHwnd, nullptr,
                 instance, nullptr);
 
   g_menuRadioDesktop = CreateWindowW(
       L"BUTTON", L"Show whole desktop",
-      WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 14, 66, 300, 24,
+      WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 14, 92, 300, 24,
       g_menuHwnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuDesktopId)), instance,
       nullptr);
   g_menuRadioWindow = CreateWindowW(
       L"BUTTON", L"Show one window",
-      WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 14, 94, 300, 24, g_menuHwnd,
+      WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 14, 120, 300, 24, g_menuHwnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuWindowId)), instance,
       nullptr);
 
@@ -6595,7 +7165,7 @@ void CreateMenuWindow() {
       WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
       WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | WS_TABSTOP | LBS_NOTIFY |
           LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-      34, 124, 496, 300, g_menuHwnd,
+      34, 150, 496, 274, g_menuHwnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuListId)), instance,
       nullptr);
   if (g_menuList) {
@@ -6628,7 +7198,7 @@ void CreateMenuWindow() {
       g_menuHwnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuApplyId)), instance,
       nullptr);
-  g_menuExit = CreateWindowW(
+  CreateWindowW(
       L"BUTTON", L"Exit VD2XrAPI05", WS_CHILD | WS_VISIBLE, 14, 542, 270, 34,
       g_menuHwnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuExitId)), instance,
@@ -6692,6 +7262,17 @@ void OpenMenuWindow() {
   SetWindowPos(g_menuHwnd, HWND_TOPMOST, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
   StartMenuPanel();
+}
+
+// Chord entry point: opens the menu window, or closes it the same way the
+// caption X does (including the unsaved-changes confirmation).
+void ToggleMenuWindow() {
+  if (!g_menuHwnd || !IsWindow(g_menuHwnd) || !IsWindowVisible(g_menuHwnd)) {
+    OpenMenuWindow();
+    return;
+  }
+  SendMessageW(g_menuHwnd, WM_CLOSE, 0, 0);
+  Log("menu: closed by chord");
 }
 
 
@@ -6958,6 +7539,12 @@ void PumpTrayMessages() {
 int main(int argc, char** argv) {
   std::setlocale(LC_ALL, "C");
 
+  // Per-monitor DPI awareness, before any window exists. Without it GetWindowRect
+  // and ClientToScreen return virtualised pixels while SetCursorPos takes
+  // physical ones, so on a 125% display every click lands at 1/1.25 of the
+  // intended point - a large offset that grows with distance from the origin.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
   if (!ParseArgs(argc, argv)) {
     PrintUsage();
     return 2;
@@ -7070,3 +7657,5 @@ int main(int argc, char** argv) {
   }
   return 0;
 }
+
+

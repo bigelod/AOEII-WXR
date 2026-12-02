@@ -1,9 +1,9 @@
 # NEXT_STEPS_TOOLING — VD2XrAPI05
 
 State of the PC-side relay tool as of 2026-12-01, after a long live-tuning
-session with the owner in the headset. This is the handover document: what the
-tool does now, the rules it enforces, what is still broken, and the order to
-finish it in.
+session with the owner in the headset, with the 2026-12-02 agent pass in
+section 0. This is the handover document: what the tool does now, the rules it
+enforces, what is still broken, and the order to finish it in.
 
 Tool: `tools/VD2XrAPI05` (`VD2XrAPI05.exe`, x64 Release, VS2022).
 Purpose: read Virtual Desktop's **VDXR** OpenXR session on the PC and emit
@@ -12,6 +12,76 @@ presentation of the desktop, a window, and a VS Code/OpenCode panel.
 
 Hard scope, unchanged: 0.4 and 0.5 only, no 0.6/0.7, no sync pixel, no
 stereo/SBS, no Android, no DRM work.
+
+## 0. Update 2026-12-02 (agent, no headset)
+
+Done in this pass; build green with 0 warnings, `-selftest` PASS:
+
+- **Dead code removed**: `g_forceFlat` (set, never read - the leftover of the
+  `Whole Desktop` freeze), `g_trayWindows`, `g_menuExit`, the `screenHeadlocked`
+  and `panelHeadlocked` config fields, `startLocalMid`, the unused `pressHand`
+  and `projectOnto` lambdas, the duplicated hover-cursor block, `SendMouseButton`,
+  `ComposePose`/`InvertPose`/`ToAnchor`/`FromAnchor`, and `surfaceId` - the last
+  leftover of the removed click owner (`-W4` had been warning about it).
+- **Grab debug frame** is now a menu item, staged like everything else and on by
+  default, and it is **one translucent quad** with a cyan border instead of four
+  edge quads. The layer budget drove it: the four-bar version could push a frame
+  to 13 layers and VDXR rejected 12 with `XR_ERROR_LAYER_LIMIT_EXCEEDED`, so a
+  failure dropped the whole frame. It turns itself to face the eye, because a
+  hand frame's +Z points away from the owner.
+- **Docs**: `README.md` menu/preset/sprite sections brought up to date;
+  `Docs/general_wxr/VD2XRAPI05.md` rewritten for owner-chosen modes, the input
+  rules, layout presets, and the layer/`SYNCHRONIZED`/close-freeze pitfalls.
+- **Menu layout verified by screenshot** with `-no-xr` plus `WM_HOTKEY` id 2
+  posted to the process's first thread. The new checkbox fits, nothing overlaps,
+  and Apply stays hidden until something is dirty.
+
+Still needs the owner in the headset: everything in section 5 item 1, the Esc/X
+freeze, and a 10-15 minute soak.
+
+## 0b. Second pass, later on 2026-12-02
+
+The pointer was rebuilt around what is actually rendered:
+
+- **The cursor is no longer a composition quad.** It is composited into the
+  captured panel image on the PC at the real Windows mouse position
+  (`DrawCursorIntoLayer`), so it cannot drift against the image and always marks
+  the click point. One cursor per frame, on the surface that owns the pointer.
+  The panel capture no longer bakes the Windows cursor in (`captureCursor=false`).
+- **Panels carry a 2 px white outline** baked into their images (`-no-outlines`),
+  so their true size is visible.
+- **Markers and lasers are coloured per hand** - red left, blue right - via a
+  two-row texture selected with `subImage.imageRect` (no extra layers).
+- **The built-in rig is now two 1.60 x 0.90 m panels at 2.2 m**, desktop below,
+  VS Code above, 0.1 m gap. The owner's saved layout overrides it.
+- **Dominance is sticky**: the dominant hand owns the cursor and only gives it up
+  on trigger/A/B/X/Y/scroll, never on a laser crossing an edge, never mid-drag.
+- **A grip gates that hand**: its trigger, buttons and stick reach nothing while
+  it is held.
+- **Chords**: L+R trigger + L+R stick click opens/closes the menu in flat mode;
+  the VR chord is unchanged; both latch until release.
+- **Routing keeps priority but only among visible surfaces** (1 mm occlusion
+  epsilon), because a 6.55 m panel behind the desktop was swallowing clicks that
+  visibly landed on the desktop.
+
+Bugs found and fixed on the way, all of which are now pitfalls in
+`Docs/general_wxr/VD2XRAPI05.md`: the process was not DPI-aware (clicks landed at
+80% of the intended point); `window == g_menuHwnd` is true for the desktop when
+the menu does not exist yet, which silently dropped every desktop click; and a
+stale `twoHand`/`dragging` mask could own both hands for ever, starving the
+desktop. Also fixed: `SendInput` was called before the cursor moved, so a click
+landed wherever the hover pointer had left it.
+
+Diagnostics added: `route left/right: menu=… panel=… plane=… -> …` once a second,
+`hover: <hand> laser entered the <surface> (count N)`, `-dump-frame PATH`,
+`cursor:` and `press …:` lines under `-verbose`, and a `clickdbg` line naming
+exactly why a press did not dispatch.
+
+Known, not fixed: `DestroySessionResources()` destroys the main, panel, marker,
+laser and grab-frame swapchains but not the menu, cursor or grab-dot ones. Those
+are destroyed at the next `CreateLayerSwapchain`, which can run after the
+session is gone, so the destroy can fail on a stale handle. Harmless so far;
+tighten it when the session-recreation path is next touched.
 
 ---
 
@@ -55,9 +125,10 @@ stereo/SBS, no Android, no DRM work.
   point so it matches the sphere.
 - **Grab spheres**: shaded spheres at the contact points; two of them in a
   two-hand grab, scaled with the panel.
-- **Debug picture frame**: four bars forming a rectangle whose width spans the
-  hands, drawn only during a two-hand grab (layer-limit safe; a 12-edge
-  wireframe exceeded VDXR's budget with `XR_ERROR_LAYER_LIMIT_EXCEEDED`).
+- **Grab debug frame**: one translucent quad, cyan border and faint fill, width
+  spanning the hands, drawn only during a two-hand grab and toggleable in the
+  menu. It replaced four edge quads (a 12-layer submission was rejected by VDXR
+  with `XR_ERROR_LAYER_LIMIT_EXCEEDED`).
 - **Lasers**: hidden for a hand that is gripping, and **both hidden** while both
   grips are held.
 
@@ -153,9 +224,10 @@ machine; the code tries M, then N, then Ctrl+Shift+M and logs which registered).
 | **`state=SYNCHRONIZED`** | Seen after focus changes; the runtime stops treating the session as foreground and the image looks frozen while tracking continues. Not ours to fix, but it must be named in the docs. |
 | **Desktop clicks / drag** | The stuck global click owner was the blocker (`owner busy (surface 2 button 2)`) and has been removed; clicks now come from the pointing hand and either trigger. **Not yet retested.** |
 | **VR toggle** | `g_forceFlat` used to disable face-lock permanently after picking "Whole Desktop"; removed, so VR mode should face-lock again. **Not yet retested.** |
-| **Dead code** | `pressHand`, `projectOnto`, `startLocalMid`, `screenHeadlocked`, `startGripOrientation` usage, and any leftovers from the removed click owner. |
-| **Debug frame toggle** | The picture frame is always drawn during a two-hand grab; it should get a menu item before shipping. |
-| **Docs** | `README.md` is close; `Docs/general_wxr/VD2XRAPI05.md` still describes the old MODE_VR-driven presentation and needs the menu, presets, cursor, frame and input rules. |
+| **Dead code** | **Done 2026-12-02**: `g_forceFlat`, `g_trayWindows`, `g_menuExit`, the two unused config fields, `startLocalMid`, `pressHand`, `projectOnto`, the duplicate hover block, `SendMouseButton`, the anchor-pose helpers and `surfaceId` are gone; the build is warning-free at `/W4`. |
+| **Debug frame toggle** | **Done 2026-12-02**: menu item (on by default) and the frame is one translucent quad instead of four layers. Not yet seen in a headset. |
+| **Docs** | **Done 2026-12-02**: `README.md` updated; `Docs/general_wxr/VD2XRAPI05.md` rewritten. |
+| **Layer budget** | The four-bar frame could reach 13 layers; VDXR rejected 12. The frame is now one layer. The `quads.size() <= 9` gate remains. |
 
 ---
 
@@ -170,13 +242,13 @@ machine; the code tries M, then N, then Ctrl+Shift+M and logs which registered).
    - VR toggle actually face-locking now that `g_forceFlat` is gone.
 2. **Catch the Esc freeze**: reproduce once, note the time, read
    `%TEMP%\vd2_*.log` for `watchdog:` and `menu: Escape pressed`.
-3. **Housekeeping**:
-   - rewrite `Docs/general_wxr/VD2XRAPI05.md` and finish `README.md`;
-   - delete dead code;
-   - add a debug-frame menu toggle;
-   - run `-selftest`;
+3. **Housekeeping** (mostly done 2026-12-02):
+   - ~~rewrite `Docs/general_wxr/VD2XRAPI05.md` and finish `README.md`~~ done;
+   - ~~delete dead code~~ done, `/W4` is clean;
+   - ~~add a debug-frame menu toggle~~ done, as a single translucent quad;
+   - ~~run `-selftest`~~ PASS (32/41 tokens, order, precision, parser);
    - soak 10–15 min with the menu opened/closed and two VR toggles, watching
-     memory, pps and the watchdog;
+     memory, pps and the watchdog - **not done**, needs the headset;
    - then commit (the repo also carries unrelated pre-existing modifications
      that must not be swept in).
 4. **Optional polish**: menu list legibility at distance, per-surface

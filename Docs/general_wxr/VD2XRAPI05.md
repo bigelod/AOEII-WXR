@@ -116,26 +116,66 @@ Quest -> Virtual Desktop stream -> VDXR (OpenXR runtime on the PC)
 
 ### The presentation layer, in one paragraph
 
-The image is a quad, and **you choose where it sits**. Flat plane is the
-default: a 58° screen 2.2 m away, a panel in fixed space that can be grabbed,
-scaled, turned and pushed like the VS Code one. **VR mode** - menu window,
-`Ctrl+Alt+M`, `FORCE_VDWXR_VR,1` on the input port, or **L + R grip with
-L + R thumbstick click** - turns it into a face-locked quad sized to the
-runtime's FOV; the same chord toggles back. `MODE_VR` from the mod is logged
-but no longer drives the presentation.
+The image is a quad, and **you choose where it sits** - not the mod, and not
+`MODE_VR`. Flat plane is the default: a 58 degree screen 2.2 m away that can be
+grabbed, scaled, turned and pushed like the VS Code one. **VR mode** - the menu
+window, a hotkey (`Ctrl+Alt+M`, falling back to `Ctrl+Alt+N`/`Ctrl+Shift+M`; the
+log names the one that registered), `FORCE_VDWXR_VR,1` on the input port, or
+**L + R grip with L + R thumbstick click** - turns it into a face-locked quad
+sized to the runtime's FOV; the same chord toggles back. `MODE_VR` from the mod
+is logged and nothing more.
 
-The VS Code panel is a second quad at 1.0 m, above the plane's centre, with a
-1.5x supersampled swapchain: right grip drags it, the wrist swing tilts it,
-grip plus thumbstick pushes it away, both grips move/scale/turn it (one hand
-forward yaws, one hand up pitches, twisting in plane rolls). Your hands touch
-the surface you grabbed: a shaded sphere marks each grab point, two of them in
-a two-hand grab. In the flat view a drawn arrow cursor follows the hand that
-clicked last - trigger left, A/X right, B/Y middle, thumbstick scroll - because
-the Windows cursor never appears in a capture. Windows Graphics Capture is used
-rather than Desktop Duplication because Virtual Desktop is already capturing
-the desktop; a second duplication on the same output fails. Everything the UI
-needs is a real window, never a modal menu: a modal loop stalls the frame loop
-and freezes the stream.
+The VS Code panel is a second quad, 1.5x supersampled, with its own placement.
+Both rigs are stored **absolutely** in `VD2XrAPI05.layout` next to the exe, so a
+good layout survives a restart: leaving VR saves the VR panel and restores the
+flat rig, entering VR restores the VR panel. **Reset layout** and **Save layout
+as default** in the menu are enabled only when they would change something.
+
+Input, in the order that took the longest to get right:
+
+- **Pointer hand**: the mouse follows the hand whose laser is on a surface - the
+  *dominant* hand if its laser hits, otherwise the other hand. There is no
+  "dominant hand must be pointing or nothing happens".
+- **Either trigger clicks** at the pointing hand's laser, and that hand becomes
+  dominant. Dominance changes only on an explicit action - trigger, A/B, X/Y, or
+  a thumbstick scroll - never because a laser crossed a panel edge, and never
+  while a mouse button is held, so a drag cannot be stolen mid-way.
+- **A grip gates that hand's PC input**: while it is down, that hand's trigger,
+  buttons and thumbstick reach nothing; grip + stick still moves the surface.
+- **Priority, not distance**: between surfaces you can actually see, the menu
+  wins over the VS Code panel over the desktop. A surface hidden behind a nearer
+  one is not hit at all, so a huge panel behind the desktop cannot capture the
+  click. One surface per hand; no click-through.
+- **Grips are the only concurrent input**: a drag or a two-hand grab owns its
+  hands and masks the other surfaces until it is released.
+- **Mouse simulation is flat-mode only.** In VR mode the panels still move, turn
+  and scale; only the menu takes clicks.
+- Menu clicks bypass the OS mouse (`ChildWindowFromPointEx`, `BM_CLICK`,
+  `LB_ITEMFROMPOINT`), so focus and foreground cannot block them.
+
+Manipulation: **grip** grabs a surface and moves it; **grip + thumbstick**
+pushes it away or pulls it closer; **both grips** move, scale and turn it from
+the line between the hands (5% scale dead zone, 0.5 degree rotation dead zone,
+and a depth split over 6 cm suppresses zoom so a forward/back hand pair is a yaw,
+not a zoom). A hand holding a grab owns that surface until it lets go.
+
+Capture is Windows Graphics Capture, not Desktop Duplication: Virtual Desktop is
+always capturing the desktop, and a second duplication on the same output fails.
+
+Sprites: the **cursor is composited into the captured image** on the PC, at the
+real Windows mouse position, so it is always exactly where a click lands - one
+cursor per frame, on whichever surface owns the pointer, never a 3D billboard
+that can drift against the image. A shaded sphere marks each grab contact point,
+and each panel carries a 2 px white outline so its true size is visible. The
+controller markers are coloured per hand - **red left, blue right** - and so are
+the lasers. Every one of those is a composition layer, and **layers are the
+scarce resource**: VDXR refused a 12-layer submission with
+`XR_ERROR_LAYER_LIMIT_EXCEEDED`. That is why the grab frame is one translucent
+quad rather than four edge bars. A quad only draws on its +Z side, so the panel,
+plane and menu each get a yawed twin to stay readable from behind.
+
+Everything the UI needs is a real window, never a modal menu: a modal loop
+stalls the frame loop and freezes the stream.
 
 > Quads closer than the runtime's **near plane render black, not clipped**. A
 > 0.75 in (0.019 m) game quad did exactly that. Keep the game quad around
@@ -213,6 +253,12 @@ the panel window** and it is picked up again when you reopen it
 (`present: panel window closed` / `present: panel reopened`). Tracking keeps
 running through both.
 
+The menu window is testable with no headset at all: run with `-no-xr` and post
+`WM_HOTKEY` with `wParam = 2` to the process's first thread - `RegisterHotKey`
+with a null window delivers it to the thread queue - then screenshot the window.
+That is how the control layout was checked after it last changed, and it catches
+overlaps and missing controls without a session.
+
 ---
 
 ## 5. Pitfalls that cost a session
@@ -253,7 +299,45 @@ running through both.
 10. **A launcher can share the game's window title.** XOPSVR's updater is
     literally `XOPS-WXR`, the same as the game, so a title match proves
     nothing. The relay waits for the mod's first packet before attaching a
-    named window, and `MODE_VR` decides face-locked versus flat afterwards.
+    named window; playback mode is the owner's choice, not the mod's.
+11. **`state=SYNCHRONIZED` looks like a frozen image with live tracking.** The
+    runtime stops treating the session as foreground after a focus change, and
+    the compositor stops presenting while `xrWaitFrame` keeps ticking. It is
+    not the relay's to fix: note it, and take focus back.
+12. **Layers are the scarce resource.** A 12-layer `xrEndFrame` was rejected
+    with `XR_ERROR_LAYER_LIMIT_EXCEEDED` and the whole frame was dropped, not
+    just the offending layer. Count layers before adding sprites - every
+    visible quad, including the back-face twins, is one.
+13. **Esc / the caption X can freeze the image.** The window close path is
+    still the one unreproduced defect: a watchdog thread logs
+    `watchdog: no frame progress for N s …` when the loop stalls, and one timed
+    reproduction is needed to tell a blocked `xrWaitFrame` from a compositor
+    stall. Until then, prefer **Close menu** in the window over the caption X,
+    and read the log rather than guessing.
+14. **Be DPI-aware, or every click lands at 1/scale.** A desktop tool that maps
+    captured pixels to `SetCursorPos` must call
+    `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)` before creating any
+    window. Otherwise `GetWindowRect`/`ClientToScreen` return virtualised pixels
+    while `SetCursorPos` takes physical ones, and on a 125% display every click
+    lands at 80% of the intended point - an offset that grows with distance from
+    the screen origin. Verify with `GetProcessDpiAwareness` (2 = per-monitor).
+15. **`nullptr` is a valid window handle.** A guard like
+    `if (window == g_menuHwnd)` is true for the *desktop* surface when the menu
+    window has never been created, because both are `nullptr`. The desktop then
+    takes the menu's "click the control directly" path and silently drops every
+    click. Always test `window && window == g_menuHwnd`.
+16. **A grab state must expire with its grip.** If a surface keeps a
+    `dragging`/`twoHand` flag while its hands are routed elsewhere, it can mask
+    the other surfaces for ever, and the early-return that skips the update is
+    exactly what prevents it from clearing. Force-own hands only while the grip
+    that started the grab is still down, and always update a surface that has an
+    active grab, even with no hands routed to it.
+17. **A 6.5 m panel at 5 m is 66 degrees wide.** Quad sizes are metres; do the
+    angle arithmetic before blaming the hit test. A panel that looks like it
+    ends on screen can extend well past what the eye judges, and a fixed
+    priority order (menu, panel, desktop) will then route clicks to something
+    that is physically behind the thing being pointed at. Priority has to mean
+    "among surfaces that are actually visible".
 
 ---
 
@@ -261,15 +345,18 @@ running through both.
 
 | Path | What |
 |---|---|
-| `tools/VD2XrAPI05/src/main.cpp` | OpenXR loop, presentation, panel, markers |
+| `tools/VD2XrAPI05/src/main.cpp` | OpenXR loop, presentation, panel, input, menu, layout presets |
 | `tools/VD2XrAPI05/src/xrapi.cpp` | 0.4/0.5 wire format, precision, sync |
 | `tools/VD2XrAPI05/src/input_forward.cpp` | InputAPI `K`/`M` to `SendInput` |
 | `tools/VD2XrAPI05/src/capture.*` | Windows Graphics Capture, window enumeration |
 | `tools/VD2XrAPI05/test/send_state.ps1` | haptics/modes/FOV into 7278 |
 | `tools/VD2XrAPI05/test/send_inputapi.ps1` | `K`/`M` quirk cases into 7728 |
+| `tools/VD2XrAPI05/test/sniff_xrapi.ps1` | live packet, token count, precision |
 | `tools/VD2XrAPI05/run.cmd` | start it in its own console, with `-log` |
 | `tools/VD2XrAPI05/README.md` | Full flag list, wire tables, troubleshooting |
+| `tools/VD2XrAPI05/app.rc` | icon resource (id 1), embedded in the exe |
 | `tools/VD2XrAPI05/assets/icon.ico` | The PC-on-wheels icon, drawn by `make_icon.ps1` |
+| `VD2XrAPI05.layout` | Saved rig presets, written next to the exe |
 
 Build: `.\build.ps1`. Test: `-selftest`. Run: `run.cmd`.
 

@@ -216,7 +216,9 @@ as composition layers while still sending tracking. `-tracking-only` (or
 | `-panel-gap M` | `0.15` | Gap between the main view and the panel. |
 | `-panel-side right\|left` | `right` | Initial panel side. |
 | `-focus-panel` | off | Bring the panel window forward at startup. |
-| `-no-markers` | off | Hide controller marker billboards and the lasers. |
+| `-no-markers` | off | Hide every sprite: controller markers, lasers, the drawn cursor, the grab spheres and the grab debug frame. |
+| `-no-outlines` | off | Do not bake the 2 px white border into each captured panel image. |
+| `-dump-frame PATH` | — | Write the first composited frame that contains the cursor as a 32-bit BMP, then keep running. Diagnostic. |
 | `-no-hand-flip-z` | off | Do not apply the Quest 2-style 180° local-Z hand roll. |
 | `-list-windows` | — | Print visible top-level windows and exit. |
 | `-log PATH` | — | Also write the console log to `PATH`. |
@@ -245,15 +247,46 @@ How it draws:
   **A/X = right click**, **B/Y = middle click**, **thumbstick = scroll wheel**
   for that window. These mouse interactions are flat-mode only; in VR mode the
   panel still moves but nothing clicks into the desktop.
-- **Pointer ownership**: whichever hand clicked last is dominant. Grip does not
-  change it, and if the dominant hand is not on a surface the other one drives
-  the pointer for that frame. The **drawn cursor** (a 32x32 arrow) and the
-  click-through follow it - the Windows cursor is not in the capture.
+- **One surface per hand, by visibility**: the menu, VS Code panel and desktop
+  plane are tested along the ray, but a surface that is hidden behind a nearer
+  one is not hit at all (1 mm epsilon), so a huge panel behind the desktop can
+  no longer steal a click. Among the surfaces you can actually see, the old
+  priority (menu, then panel, then desktop) still decides.
+- **Pointer ownership**: the *dominant* hand owns the cursor. It changes only
+  when a hand presses trigger, A/B, X/Y or scrolls its thumbstick - never
+  because a laser crosses a panel edge, and never while a mouse button is held,
+  so a drag cannot be stolen. The **drawn cursor** is composited into the
+  captured image at the real PC mouse position, so it always shows exactly where
+  a click lands.
+- **Grip gates the PC**: while a grip is down, that hand's trigger, A/B/X/Y and
+  thumbstick deflection are ignored by the PC - that hand is manipulating a
+  panel. Grip + stick still pushes and pulls the surface.
+- **Panel outlines**: a 2 px white border is baked into each captured image so
+  the true size of every panel is obvious (`-no-outlines` hides it).
+- **Menu clicks bypass the OS mouse**: the laser's UV is resolved with
+  `ChildWindowFromPointEx`, buttons are clicked with `BM_CLICK` and the list
+  with `LB_ITEMFROMPOINT`, so focus and foreground cannot block them.
 - **Grab spheres**: while a surface is gripped, a shaded sphere sits on it where
   each hand grabbed - two in a two-hand grab - so the grab reads as a hand
   touching the surface at a distance.
+- **Grab debug frame**: a translucent rectangle spanning the two hands while a
+  two-hand grab is active, showing the frame the panel's rotation is taken from.
+  Menu: **Show grab debug frame** (on by default). It is **one** quad with a
+  cyan border and a faint fill baked into a 128x128 texture, not four edge
+  quads: composition layers are the scarce resource (VDXR rejected a 12-layer
+  submission with `XR_ERROR_LAYER_LIMIT_EXCEEDED`), and a single quad also
+  shows the plane while leaving the window behind it readable. It turns itself
+  to face the eye, because a hand frame's +Z points away from the owner.
 - Lasers appear on both hands in the flat view and on the panel; in the
-  face-locked view a hand's laser appears only while it points at the panel.
+  face-locked view a hand's laser appears only while it points at a surface. A
+  gripping hand loses its laser, and both are hidden while both grips are held.
+- **Back faces**: the plane, the panel and the menu quad each get a reversed
+  twin with the same image, so they stay readable from behind.
+- **Layout presets**: the flat and VR rigs are stored separately and
+  **absolutely**, in `VD2XrAPI05.layout` next to the exe. Leaving VR saves the
+  VR panel placement and restores the flat rig; entering VR restores the VR
+  panel. **Reset layout** and **Save layout as default** in the menu are enabled
+  only when they would change something.
 - Layers composite in submission order, so the panel and markers draw over the
   face-glued game quad regardless of distance.
 - Closing the panel window is not fatal: it is picked up again within a couple
@@ -261,25 +294,42 @@ How it draws:
 
 ### 5.2 Menu window and control command
 
-The tray icon (double-click) and **Ctrl+Alt+M** open "VirtualDesktop to
-WinlatorXR XrAPI V0.5", an always-on-top window and, in the headset, a captured
-panel you can scale and click with the laser. It is a real window on purpose: a
-`TrackPopupMenu` context menu is modal and stalls the frame loop, freezing the
-stream while it is open.
+The tray icon (double-click) and a hotkey - **Ctrl+Alt+M**, or **Ctrl+Alt+N** /
+**Ctrl+Shift+M** when M is already taken (the log says which registered, and
+only one of the three does) - open "VirtualDesktop to WinlatorXR XrAPI V0.5".
+It is an always-on-top window with its own taskbar entry and, in the headset, a
+captured panel you can scale and click with the laser. It is a real window on
+purpose: a `TrackPopupMenu` context menu is modal and stalls the frame loop,
+freezing the stream while it is open. The console and the title bar use the
+PC-on-wheels icon; the title bar is dark and the list is owner-drawn dark with a
+blue selection, because a light list made the selected row unreadable.
 
-- **VR mode** checkbox, with the chord reminder: *L + R grip and thumbstick
-  click at the same time* toggles VR from either mode.
-- **Debug logging window** checkbox: the console is hidden at startup and only
-  appears when this is ticked. Its QuickEdit mode is off, because selecting text
-  in a console blocks every write and freezes the relay.
-- **Show whole desktop** / **Show one window** radio pair. The picker only lists
-  windows that behave like taskbar programs - visible, unowned, not tool
-  windows, not cloaked, not this process - shown as `Window Name | exe.exe`.
-- **Apply** only appears once something has changed, and sits above **Exit
-  VD2XrAPI05**. Apply keeps the window open; the caption X is the only way to
-  close it, and it never exits the relay. Both confirmations (unsaved changes,
-  and exit) are drawn inside the window, not as modal message boxes, so tracking
-  never stops.
+| Control | Behaviour |
+|---|---|
+| VR mode (face-locked) | pending until Apply |
+| Debug logging window | pending until Apply; shows/hides the console. QuickEdit is off, because selecting text in a console blocks every write and freezes the relay |
+| Hand rotation fix | pending until Apply; applies a 180 degree roll to the **next** two-hand rotation, not the current pose |
+| Show grab debug frame | pending until Apply; the picture frame drawn between the hands during a two-hand grab |
+| Show whole desktop / Show one window | radio pair; the list appears for the second |
+| Window list | taskbar programs only - visible, unowned, not tool windows, not cloaked, not this process - shown as `Window Name \| exe.exe` |
+| Apply | visible only while there are unsaved changes; disabled after applying |
+| Reset layout | enabled only when the rig differs from the built-in default |
+| Save layout as default | enabled only when the rig differs from the preset it would overwrite |
+| Exit VD2XrAPI05 (bottom-left) | Yes/No confirm, then exit |
+| Close menu (bottom-right) | same as the caption X; Yes/No confirm when changes are pending |
+
+**Nothing applies until Apply.** The VR mode, the debug console, the hand
+rotation fix, the grab frame, the capture choice and the radio pair are all
+staged; closing the window discards them, and the controls reload the live
+values on reopen. Both confirmations (unsaved changes, and exit) are drawn
+inside the window, not as modal message boxes, so tracking never stops. The
+caption X is not always present in the streamed desktop, so **Close menu** is
+the reliable way out - neither one exits the relay.
+
+The menu quad is captured with `PrintWindow` (`PW_CLIENTONLY |
+PW_RENDERFULLCONTENT`) because Windows Graphics Capture refuses a window owned
+by the calling process. Capturing the whole window instead of the client area
+shifted every menu click down by the caption height.
 
 An agent or script can set the mode directly by sending one of these to the
 input port (`7728` by default):
