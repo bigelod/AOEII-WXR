@@ -118,12 +118,15 @@ Quest -> Virtual Desktop stream -> VDXR (OpenXR runtime on the PC)
 
 The image is a quad, and **you choose where it sits** - not the mod, and not
 `MODE_VR`. Flat plane is the default: a 58 degree screen 2.2 m away that can be
-grabbed, scaled, turned and pushed like the VS Code one. **VR mode** - the menu
-window, a hotkey (`Ctrl+Alt+M`, falling back to `Ctrl+Alt+N`/`Ctrl+Shift+M`; the
-log names the one that registered), `FORCE_VDWXR_VR,1` on the input port, or
-**L + R grip with L + R thumbstick click** - turns it into a face-locked quad
-sized to the runtime's FOV; the same chord toggles back. `MODE_VR` from the mod
-is logged and nothing more.
+grabbed, scaled, turned and pushed like the VS Code one, with a wireframe floor
+under the player as a fixed reference. **VR mode** - the menu window, a hotkey
+(`Ctrl+Alt+M`, falling back to `Ctrl+Alt+N`/`Ctrl+Shift+M`; the log names the one
+that registered), `FORCE_VDWXR_VR,1` on the input port, or **L + R grip with
+L + R thumbstick click** - turns it into a face-locked quad sized to the runtime's
+FOV; the same chord toggles back. The face-locked quad carries no **roll**: it
+follows the head's position, yaw and pitch with world up, because a mod that
+rolls its own camera from the same pose would otherwise be double-rolled. `MODE_VR`
+from the mod is logged and nothing more.
 
 The VS Code panel is a second quad, 1.5x supersampled, with its own placement.
 Both rigs are stored **absolutely** in `VD2XrAPI05.layout` next to the exe, so a
@@ -142,10 +145,12 @@ Input, in the order that took the longest to get right:
   while a mouse button is held, so a drag cannot be stolen mid-way.
 - **A grip gates that hand's PC input**: while it is down, that hand's trigger,
   buttons and thumbstick reach nothing; grip + stick still moves the surface.
-- **Priority, not distance**: between surfaces you can actually see, the menu
-  wins over the VS Code panel over the desktop. A surface hidden behind a nearer
-  one is not hit at all, so a huge panel behind the desktop cannot capture the
-  click. One surface per hand; no click-through.
+- **Priority, not distance, for the menu**: a laser that crosses the menu consumes
+  the input outright, because the menu is drawn over everything. The VS Code
+  panel comes second and the desktop third, and between those two the nearer
+  surface wins - a panel hidden behind the desktop plane cannot capture the
+  click. One surface per hand; no click-through. The menu exists only in flat
+  mode: opening it from immersive leaves immersive first.
 - **Grips are the only concurrent input**: a drag or a two-hand grab owns its
   hands and masks the other surfaces until it is released.
 - **Mouse simulation is flat-mode only.** In VR mode the panels still move, turn

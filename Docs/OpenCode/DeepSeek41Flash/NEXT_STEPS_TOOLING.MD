@@ -310,3 +310,21 @@ its own shell.
 - **Haptics** are on by default and use the device's millisecond semantics.
 - **Double-click** is synthesised from the same hand within 700 ms, at the exact
   pixel of the first click.
+
+### Release, end of 2026-12-02
+
+- **	ools/VD2XrAPI05/Release/** holds the shippable build: VD2XrAPI05.exe,
+  openxr_loader.dll, un.cmd and a user-facing README.txt (what it is,
+  setup, controller controls, tips, honest scope, credits). The folder is
+  tracked on purpose - .gitignore has an explicit exception for it because
+  binaries and Release/ are ignored everywhere else.
+- **Input priority is settled and documented**: the menu always consumes a
+  laser that crosses it, the VS Code panel is second, the desktop/game last;
+  between panel and desktop the nearer surface wins, and a panel hidden behind
+  the desktop cannot capture. The menu only exists in flat mode - opening it
+  from immersive leaves immersive first, entering immersive closes it.
+- **Presentation is settled**: roll-free face-locked quad, immersive scale and
+  distance sliders (persisted in the layout file with the grab-frame toggle),
+  darkened captures, and the wireframe reference floor.
+- **Verified against XOPS-WXR 0.4** and a two-button test form for clicks,
+  drags, double-clicks, dominance, haptics and MODE_VR.
