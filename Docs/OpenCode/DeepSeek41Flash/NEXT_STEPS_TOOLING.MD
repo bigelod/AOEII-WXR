@@ -1,4 +1,4 @@
-# NEXT_STEPS_TOOLING — VD2XrAPI05
+﻿# NEXT_STEPS_TOOLING â€” VD2XrAPI05
 
 State of the PC-side relay tool as of 2026-12-01, after a long live-tuning
 session with the owner in the headset, with the 2026-12-02 agent pass in
@@ -72,9 +72,9 @@ stale `twoHand`/`dragging` mask could own both hands for ever, starving the
 desktop. Also fixed: `SendInput` was called before the cursor moved, so a click
 landed wherever the hover pointer had left it.
 
-Diagnostics added: `route left/right: menu=… panel=… plane=… -> …` once a second,
+Diagnostics added: `route left/right: menu=â€¦ panel=â€¦ plane=â€¦ -> â€¦` once a second,
 `hover: <hand> laser entered the <surface> (count N)`, `-dump-frame PATH`,
-`cursor:` and `press …:` lines under `-verbose`, and a `clickdbg` line naming
+`cursor:` and `press â€¦:` lines under `-verbose`, and a `clickdbg` line naming
 exactly why a press did not dispatch.
 
 Known, not fixed: `DestroySessionResources()` destroys the main, panel, marker,
@@ -103,9 +103,9 @@ tighten it when the session-recreation path is next touched.
 ### 1.2 Presentation
 
 - **Flat plane** (default): captured monitor, default pose
-  `(-0.414, -0.204, -0.980)`, size `0.77 × 0.43`.
-- **VS Code panel**: WGC capture, 1.5× supersampled swapchain
-  (`-panel-ss`), default pose `(-1.553, 2.146, -3.578)`, size `6.55 × 3.58`.
+  `(-0.414, -0.204, -0.980)`, size `0.77 Ã— 0.43`.
+- **VS Code panel**: WGC capture, 1.5Ã— supersampled swapchain
+  (`-panel-ss`), default pose `(-1.553, 2.146, -3.578)`, size `6.55 Ã— 3.58`.
 - **Menu panel**: our own settings window, captured with `PrintWindow`
   (WGC refuses our own process's window), default 1.4 m wide at 1.5 m.
 - **Back faces**: plane, panel and menu each get a reversed twin quad with the
@@ -120,7 +120,7 @@ tighten it when the session-recreation path is next touched.
 
 ### 1.3 Sprites
 
-- **Cursor**: 32×32 arrow with a thin black outline, drawn on the surface with
+- **Cursor**: 32Ã—32 arrow with a thin black outline, drawn on the surface with
   a 3 mm offset toward the eye; while dragging it sits exactly on the grab
   point so it matches the sphere.
 - **Grab spheres**: shaded spheres at the contact points; two of them in a
@@ -136,13 +136,13 @@ tighten it when the session-recreation path is next touched.
 
 ## 2. Input rules (the part that took the longest)
 
-1. **Pointer hand** — the mouse follows the hand whose laser is on a surface:
+1. **Pointer hand** â€” the mouse follows the hand whose laser is on a surface:
    the *dominant* hand if its laser hits, otherwise the other hand. There is no
    "dominant hand must be pointing or nothing happens".
 2. **Either trigger clicks** at the pointing hand's laser position, and that
    hand becomes dominant. Dominance is only ever changed by a click, never by a
    grip.
-3. **Priority, not distance** — for each hand: menu → VS Code → desktop. The
+3. **Priority, not distance** â€” for each hand: menu â†’ VS Code â†’ desktop. The
    menu wins even though the plane is physically closer.
 4. **One surface per hand**; no click-through to a surface behind another.
 5. **No global click owner.** Per-surface, per-button held flags are enough;
@@ -165,14 +165,14 @@ tighten it when the session-recreation path is next touched.
 - Starting the second grip **spawns a virtual frame**: midpoint between the
   controllers, basis from the hand line plus their average forward, span = the
   distance between them.
-- The panel takes **deltas only** — translate by the midpoint delta, rotate by
+- The panel takes **deltas only** â€” translate by the midpoint delta, rotate by
   the frame delta (or follow the frame), scale only when the hands separate
   along the line they started on (5 % dead zone; a depth split > 6 cm
   suppresses zoom so a forward/back hand pair is yaw, not zoom).
 - The basis forces **up = world up**; a degenerate frame (hand line parallel to
   forward) holds the previous orientation instead of snapping; rotation dead
-  zone 0.5°.
-- `Hand rotation fix` (menu) applies a 180° roll to the **next** two-hand
+  zone 0.5Â°.
+- `Hand rotation fix` (menu) applies a 180Â° roll to the **next** two-hand
   rotation, not the current pose.
 
 ---
@@ -220,10 +220,10 @@ machine; the code tries M, then N, then Ctrl+Shift+M and logs which registered).
 
 | Issue | State |
 |---|---|
-| **Esc / X freeze** | Still reproducible. A watchdog thread logs `watchdog: no frame progress for N s …` when the loop stalls; one timed reproduction is needed to tell a blocked `xrWaitFrame` from a compositor stall. |
-| **`state=SYNCHRONIZED`** | Seen after focus changes; the runtime stops treating the session as foreground and the image looks frozen while tracking continues. Not ours to fix, but it must be named in the docs. |
-| **Desktop clicks / drag** | The stuck global click owner was the blocker (`owner busy (surface 2 button 2)`) and has been removed; clicks now come from the pointing hand and either trigger. **Not yet retested.** |
-| **VR toggle** | `g_forceFlat` used to disable face-lock permanently after picking "Whole Desktop"; removed, so VR mode should face-lock again. **Not yet retested.** |
+| **Esc / X freeze** | **Closed 2026-12-02**: the owner re-tested after the input rework and it is good; not reproducible. The watchdog stays as the tripwire if it returns. |
+| **`state=SYNCHRONIZED`** | **Deprioritised** by the owner (2026-12-02). Still the runtime's behaviour after a focus change, not ours; named in the docs, nothing to fix here. |
+| **Desktop clicks / drag** | **Verified 2026-12-02** against XOPS and a two-button test form: clicks and drags arrive on the desktop plane and on the VS Code panel. |
+| **VR toggle** | **Verified 2026-12-02**: face-lock toggles from the menu and the chord, and the chord no longer starts a grab. |
 | **Dead code** | **Done 2026-12-02**: `g_forceFlat`, `g_trayWindows`, `g_menuExit`, the two unused config fields, `startLocalMid`, `pressHand`, `projectOnto`, the duplicate hover block, `SendMouseButton`, the anchor-pose helpers and `surfaceId` are gone; the build is warning-free at `/W4`. |
 | **Debug frame toggle** | **Done 2026-12-02**: menu item (on by default) and the frame is one translucent quad instead of four layers. Not yet seen in a headset. |
 | **Docs** | **Done 2026-12-02**: `README.md` updated; `Docs/general_wxr/VD2XRAPI05.md` rewritten. |
@@ -240,14 +240,15 @@ machine; the code tries M, then N, then Ctrl+Shift+M and logs which registered).
    - dark menu, list selection, Close menu button, Apply gating and the
      revert-on-close behaviour;
    - VR toggle actually face-locking now that `g_forceFlat` is gone.
-2. **Catch the Esc freeze**: reproduce once, note the time, read
-   `%TEMP%\vd2_*.log` for `watchdog:` and `menu: Escape pressed`.
+2. **Esc freeze**: closed on 2026-12-02 - the owner re-tested and it is good.
+   The watchdog stays as the tripwire; if it returns, read `watchdog:` and
+   `menu: Escape pressed` from the log.
 3. **Housekeeping** (mostly done 2026-12-02):
    - ~~rewrite `Docs/general_wxr/VD2XRAPI05.md` and finish `README.md`~~ done;
    - ~~delete dead code~~ done, `/W4` is clean;
    - ~~add a debug-frame menu toggle~~ done, as a single translucent quad;
    - ~~run `-selftest`~~ PASS (32/41 tokens, order, precision, parser);
-   - soak 10–15 min with the menu opened/closed and two VR toggles, watching
+   - soak 10â€“15 min with the menu opened/closed and two VR toggles, watching
      memory, pps and the watchdog - **not done**, needs the headset;
    - then commit (the repo also carries unrelated pre-existing modifications
      that must not be swept in).
@@ -283,10 +284,10 @@ its own shell.
 
 - `-log PATH` writes the console log share-read, so it can be tailed while the
   relay runs; every diagnostic below lands there.
-- Live layout logging: `panel: pos=(…) size=(…) quat=(…)` and
-  `desktop: …` whenever a surface moves, rate-limited to 400 ms.
+- Live layout logging: `panel: pos=(â€¦) size=(â€¦) quat=(â€¦)` and
+  `desktop: â€¦` whenever a surface moves, rate-limited to 400 ms.
 - Click diagnostics: `click: desktop button N`,
-  `click: trigger seen but not routed (… mask=… L=… R=…)`,
-  `click: ignored, owner busy (surface …)`.
-- `watchdog: no frame progress for N s …` when the loop stalls.
+  `click: trigger seen but not routed (â€¦ mask=â€¦ L=â€¦ R=â€¦)`,
+  `click: ignored, owner busy (surface â€¦)`.
+- `watchdog: no frame progress for N s â€¦` when the loop stalls.
 - `-verbose` adds per-stage `loop us/frame` timings and main-thread CPU.
