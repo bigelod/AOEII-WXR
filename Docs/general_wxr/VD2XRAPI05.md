@@ -136,15 +136,19 @@ as default** in the menu are enabled only when they would change something.
 
 Input, in the order that took the longest to get right:
 
-- **Pointer hand**: the mouse follows the hand whose laser is on a surface - the
-  *dominant* hand if its laser hits, otherwise the other hand. There is no
-  "dominant hand must be pointing or nothing happens".
-- **Either trigger clicks** at the pointing hand's laser, and that hand becomes
-  dominant. Dominance changes only on an explicit action - trigger, A/B, X/Y, or
-  a thumbstick scroll - never because a laser crossed a panel edge, and never
-  while a mouse button is held, so a drag cannot be stolen mid-way.
+- **The dominant hand owns the cursor**, and keeps it when a laser crosses a panel
+  edge. There is no "if the dominant hand misses, the other one drives" fallback:
+  that made the pointer jump between hands as lasers swept the edges, which read
+  as the cursor not following the trigger. Dominance changes only on an explicit
+  action - trigger, A/B, X/Y, or a thumbstick scroll - and never while a mouse
+  button is held, so a drag cannot be stolen mid-way.
 - **A grip gates that hand's PC input**: while it is down, that hand's trigger,
   buttons and thumbstick reach nothing; grip + stick still moves the surface.
+- **A press is armed, then committed**: inside 1.5 cm of hand travel it is a click
+  dispatched on release at the press pixel (hand jitter cannot nudge an icon);
+  beyond that it becomes a drag. A second press from the SAME hand within 0.7 s is
+  synthesised into a real double-click at the first click's pixel, because a laser
+  cannot land twice inside Windows' 4x4 px box at two metres.
 - **Priority, not distance, for the menu**: a laser that crosses the menu consumes
   the input outright, because the menu is drawn over everything. The VS Code
   panel comes second and the desktop third, and between those two the nearer
@@ -170,11 +174,12 @@ always capturing the desktop, and a second duplication on the same output fails.
 Sprites: the **cursor is composited into the captured image** on the PC, at the
 real Windows mouse position, so it is always exactly where a click lands - one
 cursor per frame, on whichever surface owns the pointer, never a 3D billboard
-that can drift against the image. A shaded sphere marks each grab contact point,
-and each panel carries a 2 px white outline so its true size is visible. The
-controller markers are coloured per hand - **red left, blue right** - and so are
-the lasers. Every one of those is a composition layer, and **layers are the
-scarce resource**: VDXR refused a 12-layer submission with
+that can drift against the image. A shaded sphere marks each grab contact point.
+The controller markers are coloured per hand - **red left, blue right** - and so
+are the lasers; in immersive mode they only appear when the hand is over a panel.
+A 2 px white outline can be baked into each panel with `-outlines` (off by
+default) to make its true size visible. Every sprite is a composition layer, and
+**layers are the scarce resource**: VDXR refused a 12-layer submission with
 `XR_ERROR_LAYER_LIMIT_EXCEEDED`. That is why the grab frame is one translucent
 quad rather than four edge bars. A quad only draws on its +Z side, so the panel,
 plane and menu each get a yawed twin to stay readable from behind.
@@ -183,9 +188,11 @@ Everything the UI needs is a real window, never a modal menu: a modal loop
 stalls the frame loop and freezes the stream.
 
 > Quads closer than the runtime's **near plane render black, not clipped**. A
-> 0.75 in (0.019 m) game quad did exactly that. Keep the game quad around
-> 0.3 m (`-game-distance`); the same angular size looks identical at any
-> distance, so there is nothing to gain from being closer.
+> 0.75 in (0.019 m) game quad did exactly that. The face-locked quad defaults to
+> 0.40 m (`-game-distance`), and the menu offers a distance slider; the same
+> angular size looks identical at any distance, so there is nothing to gain from
+> being closer. The companion slider (**immersive quad scale**) sizes the quad
+> relative to the FOV, so >1 overscans past the edges of the view.
 
 ---
 
@@ -221,12 +228,17 @@ PC, with no deploy to the headset.
 | `-flags-before-suffix` | a parser written against the brief's literal order |
 | `-strict-parse` | `Boolean.parseBoolean` mods where `M,1` means **false** |
 | `-no-xr` | ports only; no tracking, for InputAPI work |
-| `-haptics` | `7278` haptics forwarded to the controllers |
+| `-no-haptics` | a mod's haptics ignored (they are forwarded by default) |
 | `-immersive` / `-sbs` | the runtime-owned presentation flags |
 | `-flipX/-flipY/-flipZ` | a mirrored mod; find which axis, then fix the mod |
 | `-space STAGE` | a mod that expects a floor origin |
 | `-tracking-only` | the pre-presentation relay, no HMD image |
 | `-low-cpu` | sleep away `xrWaitFrame`'s busy wait: ~20% of a core instead of a full one on the tracking path |
+| `-game-window TITLE` | the mod's window as the presented image, instead of the desktop |
+| `-game-distance M` / `-game-scale S` | face-locked quad too close / too small; >1 scale overscans |
+| `-capture-gamma G` / `-capture-scale S` | a washed-out or too-dark capture (compositor colour handling) |
+| `-outlines` | a panel whose real size is not obvious |
+| `-dump-frame PATH` | the exact composited image, as a BMP, for measuring cursor placement |
 | second instance | `-port-out 7873 -port-in 7279 -port-input 7729` |
 
 Do **not** run the relay and `XrAPIUDPTester` at once: both want `7872`, and the
@@ -359,6 +371,7 @@ overlaps and missing controls without a session.
 | `tools/VD2XrAPI05/test/sniff_xrapi.ps1` | live packet, token count, precision |
 | `tools/VD2XrAPI05/run.cmd` | start it in its own console, with `-log` |
 | `tools/VD2XrAPI05/README.md` | Full flag list, wire tables, troubleshooting |
+| `tools/VD2XrAPI05/Release/` | Shippable build: exe, `openxr_loader.dll`, `run.cmd`, user `README.txt` |
 | `tools/VD2XrAPI05/app.rc` | icon resource (id 1), embedded in the exe |
 | `tools/VD2XrAPI05/assets/icon.ico` | The PC-on-wheels icon, drawn by `make_icon.ps1` |
 | `VD2XrAPI05.layout` | Saved rig presets, written next to the exe |

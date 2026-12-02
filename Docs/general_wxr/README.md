@@ -50,6 +50,7 @@ rather than published with any one of them.
 | **[FIRST_STEPS.md](FIRST_STEPS.md)** | Staged plan from zero to 6DOF, with human checkpoints | as the working plan |
 | **[TOOLS.md](TOOLS.md)** | Toolchain, injection vectors, testing without a headset | as needed |
 | **[VD2XRAPI05.md](VD2XRAPI05.md)** | The PC-side relay that feeds real Quest poses into a mod over VDXR, and how to test in a closed loop on the desktop | when testing on the PC |
+| **[DEVELOPMENT_ADVICE.MD](DEVELOPMENT_ADVICE.MD)** | Why the PC relay shortens every iteration, how to use it as an agent, and how it lets a "standalone" WXR experience be played through PCVR | before the first deploy, and whenever a fix feels slow |
 | **[XRAPI_UPGRADE.md](XRAPI_UPGRADE.md)** | Moving an existing port from 0.4/0.5 to 0.6 or 0.7, and why not to rush | only once a port works |
 | **[PROJECT_PLAN.md](PROJECT_PLAN.md)** | Template to copy per game; starts with an owner intake interview | at the start of each port |
 
