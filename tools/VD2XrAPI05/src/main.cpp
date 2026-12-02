@@ -78,7 +78,10 @@ void PumpTrayMessages();
 void ShowTrayBalloon(const char* title, const char* text);
 void OpenMenuWindow();
 void ToggleMenuWindow();
-void StopMenuPanel();
+// Immersive-mode sliders: a laser click sets the value, the thumbstick nudges it.
+// Defined with the rest of the menu window, used by the surface input code.
+bool MenuSliderClick(HWND child, POINT point);
+bool MenuSliderNudge(POINT point, float stickY);void StopMenuPanel();
 bool StartMenuPanel();
 bool UpdateMenuGdi();
 void UpdateLayoutButtons();
@@ -168,7 +171,8 @@ struct Config {
   bool forceGameMonitor = false;  // project the full monitor as the game layer
   int monitor = 0;
   float screenDistance = 2.2f;  // flat desktop plane distance
-  float gameDistance = 0.3f;   // head-locked game quad; 0.019 m clips black
+  float gameDistance = 0.40f;   // face-locked quad distance; below 0.019 m is black
+  float gameScale = 1.0f;       // face-locked quad size, >1 overscans the view
   float screenFov = 58.0f;     // flat plane width in degrees
   std::string panelMode = "auto";  // auto | on | off
   std::string panelTitle;
@@ -2672,7 +2676,9 @@ bool LoadLayout(const char* path, LayoutPresets& out) {
         } else {
           loaded.panelVrPose = pose;
           loaded.panelVrSize = size;
-          loaded.haveVr = true;
+          // A zero-size row means "never saved in VR", not "a panel of size
+          // zero": applying it would make the panel invisible on entry.
+          loaded.haveVr = size.width > 0.01f && size.height > 0.01f;
         }
       }
     } else if (std::strcmp(key, "plane") == 0) {
@@ -2713,16 +2719,56 @@ bool LoadLayout(const char* path, LayoutPresets& out) {
 
 // Apply the preset for the requested mode. Layouts are stored in absolute base
 // space, so they are used exactly as saved.
-void ApplyLayoutForMode(bool vr) {
-  if (!g_savedLayout.valid) return;
+// Put the panel in front of and slightly right of the head, used when entering
+// immersive mode with no saved VR placement: "a floating helper window over the
+// experience", 1.6 m ahead, 0.45 m right, facing the head.
+void PlacePanelForVr(const XrPosef& hmd) {
+  const float aspect =
+      (g_panelLayer.capture.width > 0 && g_panelLayer.capture.height > 0)
+          ? static_cast<float>(g_panelLayer.capture.width) /
+                static_cast<float>(g_panelLayer.capture.height)
+          : 1.8f;
+  const float width = 1.20f;
+  g_panelLayer.size = {width, width / aspect};
 
-  if (vr && g_savedLayout.haveVr) {
-    g_panelLayer.pose = g_savedLayout.panelVrPose;
-    g_panelLayer.size = g_savedLayout.panelVrSize;
-    g_panelLayoutInitialized = true;
+  const XrVector3f offset = {0.45f, 0.05f, -1.60f};
+  g_panelLayer.pose.position =
+      VecAdd(hmd.position, QuatRotate(hmd.orientation, offset));
+  // LookAtQuat puts the quad's +Z on the head, which is the side it draws from.
+  g_panelLayer.pose.orientation =
+      LookAtQuat(g_panelLayer.pose.position, hmd.position);
+  NormalizeQuat(g_panelLayer.pose.orientation);
+  g_panelLayoutInitialized = true;
+  Log("panel: placed for VR at (%.2f, %.2f, %.2f) size %.2f x %.2f",
+      g_panelLayer.pose.position.x, g_panelLayer.pose.position.y,
+      g_panelLayer.pose.position.z, g_panelLayer.size.width,
+      g_panelLayer.size.height);
+}
+
+void ApplyLayoutForMode(bool vr) {
+  if (vr) {
+    if (g_savedLayout.valid && g_savedLayout.haveVr) {
+      g_panelLayer.pose = g_savedLayout.panelVrPose;
+      g_panelLayer.size = g_savedLayout.panelVrSize;
+      g_panelLayoutInitialized = true;
+      return;
+    }
+    // No VR placement has ever been saved: put it where it is useful instead of
+    // leaving it at the flat-layout position or a zero-size pose.
+    PlacePanelForVr(g_currentHmdPose);
     return;
   }
 
+  if (!g_savedLayout.valid) {
+    // No preset at all: return to the built-in rig rather than leaving the panel
+    // where immersive mode put it.
+    g_panelLayer.pose = kDefaultPanelPose;
+    g_panelLayer.size = kDefaultPanelSize;
+    g_mainLayer.pose = kDefaultPlanePose;
+    g_mainLayer.size = kDefaultPlaneSize;
+    g_panelLayoutInitialized = true;
+    return;
+  }
   if (!g_cfg.panelLayoutGiven) {
     g_panelLayer.pose = g_savedLayout.panelPose;
     g_panelLayer.size = g_savedLayout.panelSize;
@@ -2776,7 +2822,12 @@ void ResetLayoutToDefault() {
   g_panelLayoutInitialized = true;
   g_mainLayer.pose = kDefaultPlanePose;
   g_mainLayer.size = kDefaultPlaneSize;
-  Log("layout: reset to the built-in defaults");
+  // Reset while immersive means the VR placement too: back to the built-in
+  // "floating helper" position, not the flat panel's pose.
+  if (g_vrMode) {
+    PlacePanelForVr(g_currentHmdPose);
+  }
+  Log("layout: reset to the built-in defaults%s", g_vrMode ? " (VR)" : "");
 }
 
 // Save whichever preset the current mode owns, keeping the other one intact.
@@ -3101,6 +3152,8 @@ bool ClickMenuControlAt(float u, float v) {
 
   HWND child = ChildWindowFromPointEx(g_menuHwnd, point, CWP_SKIPINVISIBLE);
   if (!child || child == g_menuHwnd) return false;
+
+  if (MenuSliderClick(child, point)) return true;
 
   wchar_t className[32] = {};
   GetClassNameW(child, className, 32);
@@ -3491,6 +3544,29 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
   }
 
   updateHoverCursor();
+
+  // Over the menu, a stick nudges the slider under the laser. Done here rather
+  // than through the OS wheel so the direction is ours: up increases.
+  if (surface == GrabSurface::Menu && g_menuHwnd && IsWindow(g_menuHwnd)) {
+    const int hand = g_dominantHand;
+    const bool hits = hand == 0 ? leftHitPanel : rightHitPanel;
+    const float stickY = hand == 0 ? frame.left.stick[1] : frame.right.stick[1];
+    if (hits && std::fabs(stickY) > 0.5f) {
+      RECT client = {};
+      if (GetClientRect(g_menuHwnd, &client)) {
+        const XrVector2f& uv = hand == 0 ? leftUv : rightUv;
+        POINT point = {
+            static_cast<LONG>(std::clamp(uv.x, 0.0f, 1.0f) * client.right),
+            static_cast<LONG>(std::clamp(uv.y, 0.0f, 1.0f) * client.bottom)};
+        static uint64_t lastNudge = 0;
+        const uint64_t now = GetTickCount64();
+        if (now - lastNudge >= 80) {
+          lastNudge = now;
+          MenuSliderNudge(point, stickY);
+        }
+      }
+    }
+  }
 
   // Grabs and clicks need the hand to be actually in use; hovering does not.
   // A held chord (grips + stick clicks) must not also start a grab: the owner
@@ -3954,8 +4030,11 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     }
 
     const float d = g_cfg.gameDistance;
-    const float width = 2.0f * d * std::tan(fovX * (kPi / 360.0f));
-    const float height = 2.0f * d * std::tan(fovY * (kPi / 360.0f));
+    // The scale multiplies the FOV-fitted size, so >1 overscans past the edges of
+    // the view and <1 leaves a border, without changing the distance.
+    const float scale = std::clamp(g_cfg.gameScale, 0.5f, 2.0f);
+    const float width = 2.0f * d * std::tan(fovX * (kPi / 360.0f)) * scale;
+    const float height = 2.0f * d * std::tan(fovY * (kPi / 360.0f)) * scale;
 
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad.space = g_xr.viewSpace;  // head-locked: stuck to the face
@@ -6053,7 +6132,10 @@ void PrintUsage() {
       "                       -game-window/-game-hwnd was given.\n"
       "  -monitor N           Desktop fallback monitor (default 0, primary).\n"
       "  -screen-distance M   Flat desktop plane distance (default 2.2 m).\n"
-      "  -game-distance M     Head-locked game quad distance (default 0.30 m;\n"
+      "  -game-distance M     Head-locked game quad distance (default 0.40 m;\n"
+      "                       below 0.019 m it renders black).\n"
+      "  -game-scale S        Face-locked quad size multiplier (default 1.0;\n"
+      "                       >1 overscans past the edges of the HMD view).\n"
       "                       0.019 m / 0.75 in is inside the near plane and clips).\n"
       "  -screen-fov DEG      Flat desktop plane width in degrees (default 58).\n"
       "  -panel auto|on|off   VS Code/OpenCode floating panel (default auto).\n"
@@ -6213,6 +6295,12 @@ bool ParseArgs(int argc, char** argv) {
       if (!value(i, v) || !ParseFloatValue(v, g_cfg.gameDistance) ||
           g_cfg.gameDistance <= 0.005f) {
         Log("bad -game-distance value '%s'", v.c_str());
+        return false;
+      }
+    } else if (EqualsCI(arg, "-game-scale")) {
+      if (!value(i, v) || !ParseFloatValue(v, g_cfg.gameScale) ||
+          g_cfg.gameScale < 0.5f || g_cfg.gameScale > 2.0f) {
+        Log("bad -game-scale value '%s'", v.c_str());
         return false;
       }
     } else if (EqualsCI(arg, "-screen-fov")) {
@@ -6781,6 +6869,10 @@ constexpr int kMenuDebugId = 209;
 constexpr int kMenuFlipId = 213;
 constexpr int kMenuCloseMenuId = 214;
 constexpr int kMenuGrabFrameId = 215;
+constexpr int kMenuScaleId = 216;
+constexpr int kMenuScaleTextId = 217;
+constexpr int kMenuDistId = 218;
+constexpr int kMenuDistTextId = 219;
 
 // Dark menu colours: a light list makes the selected row hard to see.
 constexpr COLORREF kMenuDark = RGB(28, 30, 34);
@@ -6795,6 +6887,76 @@ HWND g_menuRadioDesktop = nullptr;
 HWND g_menuRadioWindow = nullptr;
 HWND g_menuApply = nullptr;
 HWND g_menuReset = nullptr;
+HWND g_menuScale = nullptr;      // immersive quad scale, 0.90..1.25
+HWND g_menuScaleText = nullptr;
+HWND g_menuDist = nullptr;       // immersive quad distance, 0.25..1.00 m
+HWND g_menuDistText = nullptr;
+
+// Slider <-> value mapping for the two immersive-mode controls.
+int ScaleToPos(float scale) {
+  const float t = std::clamp((scale - 0.90f) / 0.35f, 0.0f, 1.0f);
+  return static_cast<int>(std::lround(t * 100.0f));
+}
+float PosToScale(int pos) { return 0.90f + 0.35f * (pos / 100.0f); }
+int DistanceToPos(float metres) {
+  const float t = std::clamp((metres - 0.25f) / 0.75f, 0.0f, 1.0f);
+  return static_cast<int>(std::lround(t * 100.0f));
+}
+float PosToDistance(int pos) { return 0.25f + 0.75f * (pos / 100.0f); }
+
+void UpdateImmersiveLabels() {
+  if (g_menuScaleText && g_menuScale) {
+    const float scale =
+        PosToScale(static_cast<int>(SendMessageW(g_menuScale, TBM_GETPOS, 0, 0)));
+    wchar_t text[64] = {};
+    swprintf_s(text, L"Immersive quad scale: %.2f", scale);
+    SetWindowTextW(g_menuScaleText, text);
+  }
+  if (g_menuDistText && g_menuDist) {
+    const float distance =
+        PosToDistance(static_cast<int>(SendMessageW(g_menuDist, TBM_GETPOS, 0, 0)));
+    wchar_t text[64] = {};
+    swprintf_s(text, L"Immersive quad distance: %.2f m", distance);
+    SetWindowTextW(g_menuDistText, text);
+  }
+}
+// The laser cannot press-and-drag a slider, so a click sets the value from the
+// click position: the same gesture as clicking a trackbar on the desktop.
+bool MenuSliderClick(HWND child, POINT point) {
+  if (!child || (child != g_menuScale && child != g_menuDist)) return false;
+
+  RECT bar = {};
+  if (!GetClientRect(child, &bar)) return false;
+  POINT local = point;
+  MapWindowPoints(g_menuHwnd, child, &local, 1);
+  const int width = std::max<int>(1, bar.right - bar.left);
+  const int pos = std::clamp(
+      static_cast<int>(std::lround(100.0f * local.x / width)), 0, 100);
+  SendMessageW(child, TBM_SETPOS, TRUE, pos);
+  SendMessageW(g_menuHwnd, WM_HSCROLL,
+               MAKEWPARAM(SB_THUMBPOSITION, pos),
+               reinterpret_cast<LPARAM>(child));
+  return true;
+}
+
+// Thumbstick nudge while the laser hovers a slider. Stick up increases, matching
+// the value order on screen.
+bool MenuSliderNudge(POINT point, float stickY) {
+  if (!g_menuHwnd) return false;
+  HWND child = ChildWindowFromPointEx(g_menuHwnd, point, CWP_SKIPINVISIBLE);
+  if (!child || (child != g_menuScale && child != g_menuDist)) return false;
+  if (std::fabs(stickY) < 0.5f) return false;
+
+  const int step = stickY > 0.0f ? 2 : -2;
+  const int pos = static_cast<int>(SendMessageW(child, TBM_GETPOS, 0, 0));
+  const int next = std::clamp(pos + step, 0, 100);
+  if (next == pos) return false;
+  SendMessageW(child, TBM_SETPOS, TRUE, next);
+  SendMessageW(g_menuHwnd, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, next),
+               reinterpret_cast<LPARAM>(child));
+  return true;
+}
+
 HWND g_menuSave = nullptr;
 HWND g_menuConfirmText = nullptr;
 HWND g_menuConfirmYes = nullptr;
@@ -6920,7 +7082,12 @@ void UpdateLayoutButtons() {
       SizeNear(g_panelLayer.size, kDefaultPanelSize);
   const bool planeDefault = PoseNear(g_mainLayer.pose, kDefaultPlanePose) &&
                             SizeNear(g_mainLayer.size, kDefaultPlaneSize);
-  EnableWindow(g_menuReset, (panelDefault && planeDefault) ? FALSE : TRUE);
+  // Reset is also meaningful when a VR placement has been saved and would be
+  // cleared: "defaults" includes the immersive panel.
+  EnableWindow(g_menuReset, (panelDefault && planeDefault &&
+                             !g_savedLayout.haveVr)
+                                ? FALSE
+                                : TRUE);
 
   bool modified = !(panelDefault && planeDefault);
   if (g_savedLayout.valid) {
@@ -6975,6 +7142,18 @@ void RefreshMenuControls() {
 
   SetWindowListEnabled(windowMode);
   SetMenuDirty(false);
+
+  if (g_menuScale) {
+    SendMessageW(g_menuScale, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_menuScale, TBM_SETPOS, TRUE, ScaleToPos(g_cfg.gameScale));
+  }
+  if (g_menuDist) {
+    SendMessageW(g_menuDist, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+    SendMessageW(g_menuDist, TBM_SETPOS, TRUE,
+                 DistanceToPos(g_cfg.gameDistance));
+  }
+  UpdateImmersiveLabels();
+
   UpdateLayoutButtons();
 }
 
@@ -6995,6 +7174,14 @@ void ApplyMenuChanges() {
   if (HWND frame = GetDlgItem(g_menuHwnd, kMenuGrabFrameId)) {
     g_showGrabFrame =
         SendMessageW(frame, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  }
+  if (g_menuScale) {
+    g_cfg.gameScale =
+        PosToScale(static_cast<int>(SendMessageW(g_menuScale, TBM_GETPOS, 0, 0)));
+  }
+  if (g_menuDist) {
+    g_cfg.gameDistance = PosToDistance(
+        static_cast<int>(SendMessageW(g_menuDist, TBM_GETPOS, 0, 0)));
   }
   if (HWND debug = GetDlgItem(g_menuHwnd, kMenuDebugId)) {
     g_debugWindow =
@@ -7019,10 +7206,11 @@ void ApplyMenuChanges() {
   SetVrMode(wantVr);
 
   SetMenuDirty(false);
-  Log("menu: applied (VR %s, %s, flip %s, debug %s, grab frame %s)",
+  Log("menu: applied (VR %s, %s, flip %s, debug %s, grab frame %s, "
+      "immersive scale %.2f at %.2f m)",
       g_vrMode ? "on" : "off", windowMode ? "one window" : "whole desktop",
       g_cfg.panelFlip180 ? "on" : "off", g_debugWindow ? "on" : "off",
-      g_showGrabFrame ? "on" : "off");
+      g_showGrabFrame ? "on" : "off", g_cfg.gameScale, g_cfg.gameDistance);
 }
 
 void ShowMenuConfirm(bool exitConfirm) {
@@ -7046,8 +7234,15 @@ void HideMenuConfirm() {
 
 LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wParam,
                              LPARAM lParam) {
-  (void)lParam;
   switch (msg) {
+    case WM_HSCROLL: {
+      const HWND bar = reinterpret_cast<HWND>(lParam);
+      if (bar == g_menuScale || bar == g_menuDist) {
+        SetMenuDirty(true);
+        UpdateImmersiveLabels();
+      }
+      return 0;
+    }
     case WM_COMMAND: {
       const int id = LOWORD(wParam);
       const int code = HIWORD(wParam);
@@ -7257,11 +7452,33 @@ void CreateMenuWindow() {
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuWindowId)), instance,
       nullptr);
 
+  // Immersive-mode quad controls, staged until Apply like everything else.
+  g_menuScaleText = CreateWindowW(
+      L"STATIC", L"Immersive quad scale: 1.00", WS_CHILD | WS_VISIBLE, 320, 92,
+      240, 18, g_menuHwnd,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuScaleTextId)), instance,
+      nullptr);
+  g_menuScale = CreateWindowW(
+      L"msctls_trackbar32", L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
+      320, 110, 240, 30, g_menuHwnd,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuScaleId)), instance,
+      nullptr);
+  g_menuDistText = CreateWindowW(
+      L"STATIC", L"Immersive quad distance: 0.40 m", WS_CHILD | WS_VISIBLE, 320,
+      146, 240, 18, g_menuHwnd,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuDistTextId)), instance,
+      nullptr);
+  g_menuDist = CreateWindowW(
+      L"msctls_trackbar32", L"", WS_CHILD | WS_VISIBLE | TBS_HORZ | TBS_NOTICKS,
+      320, 164, 240, 30, g_menuHwnd,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuDistId)), instance,
+      nullptr);
+
   g_menuList = CreateWindowExW(
       WS_EX_CLIENTEDGE, L"LISTBOX", nullptr,
       WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | WS_TABSTOP | LBS_NOTIFY |
           LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-      34, 150, 496, 274, g_menuHwnd,
+      34, 210, 496, 214, g_menuHwnd,
       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMenuListId)), instance,
       nullptr);
   if (g_menuList) {
