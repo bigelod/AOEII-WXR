@@ -2213,12 +2213,12 @@ bool CreateFloorTexture() {
   if (g_floorLayer.staticSrv) return true;
   if (!g_xr.d3dDevice) return false;
 
-  constexpr int size = 1024;
-  constexpr int cells = 16;  // 1 m squares on the 16 m floor
+  constexpr int size = 1000;   // divisible by cells, so the lines land on pixels
+  constexpr int cells = 5;     // 2 m squares on the 10 m floor
   constexpr int cell = size / cells;
-  // Battlezone-style vector display: a 1 px bright vector with a wide phosphor
-  // halo, rather than a fat neon tube.
-  constexpr float sigma = 5.0f;
+  // A 1 px bright vector with a 2 px Gaussian halo, faded hard so the grid reads
+  // as wireframe rather than glowing bars.
+  constexpr float sigma = 1.2f;
   constexpr float coreRadius = 0.75f;
   std::vector<uint32_t> pixels(static_cast<size_t>(size) * size, 0xFF000000u);
 
@@ -2235,8 +2235,11 @@ bool CreateFloorTexture() {
       const float gy = std::exp(-(dy * dy) / (2.0f * sigma * sigma));
       const float glow = 1.0f - (1.0f - gx) * (1.0f - gy);
       const float core = (dx < coreRadius || dy < coreRadius) ? 1.0f : 0.0f;
+      // Squaring the falloff keeps the soft edge next to the line but kills the
+      // long tail: black again within about 5 px.
       const float intensity =
-          std::clamp(std::max(core, glow * 0.9f), 0.0f, 1.0f) * 0.65f;
+          std::clamp(std::max(core, std::pow(glow, 2.2f) * 0.9f), 0.0f, 1.0f) *
+          0.65f;
       if (intensity <= 0.004f) continue;  // black between the lines
 
       // Vector green: thin bright core, phosphor halo, no red except the core.
@@ -4221,7 +4224,7 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     // the player rather than something glued to the head (which made people
     // seasick with the skybox). 20 x 20 m, 2.5 m grid cells, 1.5 m below the eye.
     if (g_floorLayer.active && AcquireBlitRelease(g_floorLayer)) {
-      const float floorSize = 16.0f;  // 32 cells x 0.5 m
+      const float floorSize = 10.0f;  // 5 cells x 2 m
       XrCompositionLayerQuad floor = {XR_TYPE_COMPOSITION_LAYER_QUAD};
       floor.space = g_xr.baseSpace;
       floor.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
