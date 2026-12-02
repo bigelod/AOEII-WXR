@@ -2953,6 +2953,15 @@ void SetVrMode(bool on) {
   if (on == g_vrMode) return;
 
   CancelManipulation();
+
+  if (on && g_menuHwnd && IsWindow(g_menuHwnd) &&
+      IsWindowVisible(g_menuHwnd)) {
+    // The menu is a flat-mode surface: entering immersive closes it rather than
+    // leaving a popup over the game.
+    StopMenuPanel();
+    ShowWindow(g_menuHwnd, SW_HIDE);
+    Log("menu: closed on entering immersive");
+  }
   if (on) {
     g_vrMode = true;
     ApplyLayoutForMode(true);
@@ -4180,16 +4189,19 @@ GSurface NearestSurface(const HandFrame& hand, float& distance,
   const float panelD = hitDistance(g_panelLayer);
   const float planeD = ModFaceLocked() ? -1.0f : hitDistance(g_mainLayer);
 
+  // The menu is a small popup drawn on top of everything: if the laser crosses
+  // it, it consumes the input regardless of what is nearer. The panel and the
+  // desktop are different - the panel is huge, so a panel hit that is hidden
+  // behind the desktop plane must not capture the click.
   auto visible = [&](float d) {
     if (d < 0.0f) return false;
-    if (menuD >= 0.0f && menuD < d - kOcclusionEpsilon) return false;
     if (panelD >= 0.0f && panelD < d - kOcclusionEpsilon) return false;
     if (planeD >= 0.0f && planeD < d - kOcclusionEpsilon) return false;
     return true;
   };
 
   GSurface result = GSurface::None;
-  if (visible(menuD)) {
+  if (menuD >= 0.0f) {
     distance = menuD;
     result = GSurface::Menu;
   } else if (visible(panelD)) {
@@ -7879,6 +7891,12 @@ void CreateMenuWindow() {
 }
 
 void OpenMenuWindow() {
+  // The menu only exists in flat mode: opening it from immersive mode drops out of
+  // immersive first, so the menu and the game are never competing for the laser.
+  if (g_vrMode) {
+    Log("menu: opened from VR mode, leaving immersive");
+    SetVrMode(false);
+  }
   CreateMenuWindow();
   if (!g_menuHwnd) return;
   HideMenuConfirm();
