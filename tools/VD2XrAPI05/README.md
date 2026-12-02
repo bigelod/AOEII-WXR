@@ -218,7 +218,8 @@ as composition layers while still sending tracking. `-tracking-only` (or
 | `-panel-side right\|left` | `right` | Initial panel side. |
 | `-focus-panel` | off | Bring the panel window forward at startup. |
 | `-no-markers` | off | Hide every sprite: controller markers, lasers, the drawn cursor, the grab spheres and the grab debug frame. |
-| `-no-outlines` | off | Do not bake the 2 px white border into each captured panel image. |
+| `-outlines` | off | Bake a 2 px white border into each captured panel image. |
+| `-no-outlines` | — | Explicit off, for scripts that share a command line. |
 | `-dump-frame PATH` | â€” | Write the first composited frame that contains the cursor as a 32-bit BMP, then keep running. Diagnostic. |
 | `-no-hand-flip-z` | off | Do not apply the Quest 2-style 180Â° local-Z hand roll. |
 | `-list-windows` | â€” | Print visible top-level windows and exit. |
@@ -262,8 +263,8 @@ How it draws:
 - **Grip gates the PC**: while a grip is down, that hand's trigger, A/B/X/Y and
   thumbstick deflection are ignored by the PC - that hand is manipulating a
   panel. Grip + stick still pushes and pulls the surface.
-- **Panel outlines**: a 2 px white border is baked into each captured image so
-  the true size of every panel is obvious (`-no-outlines` hides it).
+- **Panel outlines** are **off by default**; `-outlines` bakes a 2 px white border
+  into each captured image so the true size of every panel is obvious.
 - **Menu clicks bypass the OS mouse**: the laser's UV is resolved with
   `ChildWindowFromPointEx`, buttons are clicked with `BM_CLICK` and the list
   with `LB_ITEMFROMPOINT`, so focus and foreground cannot block them.

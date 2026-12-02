@@ -791,9 +791,10 @@ PresentLayer g_menuLayer;  // the mode/window menu, shown as a quad in VR
 PresentLayer g_cursorLayer;  // pointer sprite for the flat panels
 PresentLayer g_grabDotLayer;  // "remote grab hand" dot on a gripped surface
 PresentLayer g_grabFrameLayer;  // two-hand grab debug frame, one translucent quad
+PresentLayer g_floorLayer;        // procedural starfield behind the face-locked view
 PresentLayer g_markerLayer;
 PresentLayer g_laserLayer;
-bool g_showOutlines = true;   // white border baked around each captured image
+bool g_showOutlines = false;  // white border baked around each captured image
 ComPtr<ID3D11ShaderResourceView> g_whiteSrv;
 bool g_markersEnabled = true;
 bool g_laserEnabled = true;
@@ -932,6 +933,7 @@ bool ModFaceLocked() { return g_vrMode; }
 bool g_blitReady = false;
 ComPtr<ID3D11VertexShader> g_blitVS;
 ComPtr<ID3D11PixelShader> g_blitPS;
+ComPtr<ID3D11PixelShader> g_blitPSOpaque;  // same blit, alpha forced to 1
 ComPtr<ID3D11SamplerState> g_blitSampler;
 HWND g_panelHwnd = nullptr;
 HWND g_menuHwnd = nullptr;  // the mode/window menu window, defined below
@@ -1607,6 +1609,11 @@ VSOut VSMain(uint id : SV_VertexID) {
 float4 PSMain(VSOut i) : SV_Target {
   return src.Sample(samp, i.uv);
 }
+float4 PSMainOpaque(VSOut i) : SV_Target {
+  // Captured panels are opaque: force alpha 1 so a runtime that composites with
+  // source alpha cannot wash the image out against whatever is behind it.
+  return float4(src.Sample(samp, i.uv).rgb, 1.0);
+}
 )";
 
   ComPtr<ID3DBlob> vsBlob;
@@ -1642,6 +1649,19 @@ float4 PSMain(VSOut i) : SV_Target {
           static_cast<unsigned long>(hr));
     }
     return false;
+  }
+
+  ComPtr<ID3DBlob> opaqueBlob;
+  ComPtr<ID3DBlob> opaqueError;
+  if (FAILED(D3DCompile(kBlitHlsl, std::strlen(kBlitHlsl), "blit", nullptr,
+                        nullptr, "PSMainOpaque", "ps_5_0", 0, 0,
+                        opaqueBlob.GetAddressOf(),
+                        opaqueError.GetAddressOf()))) {
+    Log("present: PSMainOpaque compile failed");
+  } else if (FAILED(g_xr.d3dDevice->CreatePixelShader(
+                 opaqueBlob->GetBufferPointer(), opaqueBlob->GetBufferSize(),
+                 nullptr, g_blitPSOpaque.GetAddressOf()))) {
+    Log("present: CreatePixelShader(opaque) failed");
   }
 
   if (FAILED(g_xr.d3dDevice->CreateVertexShader(
@@ -2130,6 +2150,9 @@ void DrawCursorIntoLayer(const PresentLayer& layer, uint32_t imageIndex,
   viewport.MaxDepth = 1.0f;
 
   context->RSSetViewports(1, &viewport);
+  // The cursor is composited into the captured image, so it must NOT inherit the
+  // opaque capture shader: its transparency is what makes it an arrow.
+  context->PSSetShader(g_blitPS.Get(), nullptr, 0);
   context->OMSetBlendState(g_bakeBlend.Get(), nullptr, 0xffffffff);
   ID3D11ShaderResourceView* srv = g_cursorLayer.staticSrv.Get();
   context->PSSetShaderResources(0, 1, &srv);
@@ -2151,6 +2174,9 @@ void DrawOutlineIntoLayer(const PresentLayer& layer, uint32_t imageIndex,
   ID3D11DeviceContext* context = g_xr.d3dContext.Get();
   ID3D11ShaderResourceView* srv = g_whiteSrv.Get();
   context->PSSetShaderResources(0, 1, &srv);
+  // White, opaque; the capture shader is fine here, but be explicit.
+  context->PSSetShader(g_blitPSOpaque ? g_blitPSOpaque.Get() : g_blitPS.Get(),
+                       nullptr, 0);
 
   const float w = static_cast<float>(layer.width);
   const float h = static_cast<float>(layer.height);
@@ -2170,6 +2196,70 @@ void DrawOutlineIntoLayer(const PresentLayer& layer, uint32_t imageIndex,
 
   ID3D11ShaderResourceView* nullSrv = nullptr;
   context->PSSetShaderResources(0, 1, &nullSrv);
+}
+
+// A Tron-style floor: a world-locked horizontal grid of neon green lines on
+// black, 8 cells per texture and 2.5 m per cell, so it reads as a fixed
+// reference floor under the player rather than something glued to the head.
+bool CreateFloorTexture() {
+  if (g_floorLayer.staticSrv) return true;
+  if (!g_xr.d3dDevice) return false;
+
+  constexpr int size = 1024;
+  constexpr int cells = 8;
+  constexpr int cell = size / cells;
+  constexpr int lineWidth = 4;  // 3 px core plus a 1 px fade
+  std::vector<uint32_t> pixels(static_cast<size_t>(size) * size, 0xFF000000u);
+
+  for (int y = 0; y < size; ++y) {
+    for (int x = 0; x < size; ++x) {
+      const int mx = x % cell;
+      const int my = y % cell;
+      const int distance =
+          std::min(std::min(mx, cell - mx), std::min(my, cell - my));
+      if (distance >= lineWidth) continue;  // black between the lines
+
+      // Bright neon core, fading to black at the edge of the line.
+      const float t = 1.0f - static_cast<float>(distance) / lineWidth;
+      const uint32_t r = static_cast<uint32_t>(24.0f * t);
+      const uint32_t g = static_cast<uint32_t>(255.0f * t);
+      const uint32_t b = static_cast<uint32_t>(130.0f * t);
+      pixels[static_cast<size_t>(y) * size + x] =
+          (255u << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+
+  D3D11_TEXTURE2D_DESC desc = {};
+  desc.Width = size;
+  desc.Height = size;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_IMMUTABLE;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+  D3D11_SUBRESOURCE_DATA data = {};
+  data.pSysMem = pixels.data();
+  data.SysMemPitch = size * sizeof(uint32_t);
+
+  ComPtr<ID3D11Texture2D> texture;
+  if (FAILED(g_xr.d3dDevice->CreateTexture2D(&desc, &data,
+                                              texture.GetAddressOf()))) {
+    Log("present: sky texture creation failed");
+    return false;
+  }
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+  srvDesc.Format = desc.Format;
+  srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srvDesc.Texture2D.MipLevels = 1;
+  if (FAILED(g_xr.d3dDevice->CreateShaderResourceView(
+          texture.Get(), &srvDesc, g_floorLayer.staticSrv.GetAddressOf()))) {
+    Log("present: sky SRV creation failed");
+    return false;
+  }
+  return true;
 }
 
 void BlitLayer(PresentLayer& layer, uint32_t imageIndex) {
@@ -2198,6 +2288,10 @@ void BlitLayer(PresentLayer& layer, uint32_t imageIndex) {
       layer.staticSrv ? layer.staticSrv.Get()
                       : (layer.capture.hasFrame ? layer.capture.srv.Get()
                                                 : nullptr);
+  // Captures are opaque images; sprites carry their alpha.
+  if (!layer.staticSrv && g_blitPSOpaque) {
+    context->PSSetShader(g_blitPSOpaque.Get(), nullptr, 0);
+  }
   if (srv) {
     context->PSSetShaderResources(0, 1, &srv);
     context->Draw(3, 0);
@@ -2325,18 +2419,13 @@ bool AcquireBlitRelease(PresentLayer& layer, GrabSurface cursorSurface =
     XrVector2f uv = {};
     if (LayerCursorUv(layer, window, menu, uv)) {
       DrawCursorIntoLayer(layer, imageIndex, uv);
-      if (!g_dumpedFrame && !g_dumpFramePath.empty()) {
-        POINT cursor = {};
-        GetCursorPos(&cursor);
-        Log("dump: cursor screen (%ld,%ld) uv=(%.4f,%.4f) layer %ux%u -> px "
-            "(%d,%d)",
-            cursor.x, cursor.y, uv.x, uv.y, layer.width, layer.height,
-            static_cast<int>(uv.x * layer.width),
-            static_cast<int>(uv.y * layer.height));
-        g_dumpedFrame =
-            DumpLayerImage(layer, imageIndex, g_dumpFramePath.c_str());
-      }
     }
+  }
+
+  // Colour check: dump the first composited *desktop* frame whether or not the
+  // cursor is on it, so the relay's own image can be compared with a screen grab.
+  if (!g_dumpedFrame && !g_dumpFramePath.empty() && &layer == &g_mainLayer) {
+    g_dumpedFrame = DumpLayerImage(layer, imageIndex, g_dumpFramePath.c_str());
   }
 
   XrSwapchainImageReleaseInfo release = {
@@ -2552,6 +2641,12 @@ bool CreatePresentationSwapchains() {
     }
   } else {
     g_laserEnabled = false;
+  }
+
+  if (CreateFloorTexture()) {
+    if (!CreateLayerSwapchain(g_floorLayer, 1024, 1024)) {
+      Log("present: sky swapchain failed");
+    }
   }
 
   UpdatePresentationLayout();
@@ -3102,6 +3197,51 @@ void LogCaptureGeometry() {
     if (GetClientRect(g_menuHwnd, &client)) logRect("menu client", client);
     Log("cursor map: menu uses the client rect (PrintWindow)");
   }
+}
+
+// Blend mode for the submitted frames. OPAQUE makes the runtime give us a black
+// background; ALPHA_BLEND lets the runtime's own environment (Virtual Desktop's
+// skybox) show through wherever our layers are transparent - a free skybox. It is
+// chosen once the instance and system exist, and cached.
+XrEnvironmentBlendMode ChooseEnvironmentBlendMode() {
+  static XrEnvironmentBlendMode chosen = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  static bool decided = false;
+  if (decided) return chosen;
+  decided = true;
+
+  if (g_xr.instance == XR_NULL_HANDLE || g_xr.systemId == XR_NULL_SYSTEM_ID) {
+    return chosen;
+  }
+
+  uint32_t count = 0;
+  if (XR_FAILED(xrEnumerateEnvironmentBlendModes(
+          g_xr.instance, g_xr.systemId,
+          XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &count, nullptr)) ||
+      count == 0) {
+    Log("environment blend: opaque (runtime offers none)");
+    return chosen;
+  }
+
+  std::vector<XrEnvironmentBlendMode> modes(count);
+  if (XR_FAILED(xrEnumerateEnvironmentBlendModes(
+          g_xr.instance, g_xr.systemId,
+          XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, count, &count,
+          modes.data()))) {
+    Log("environment blend: opaque (enumeration failed)");
+    return chosen;
+  }
+
+  for (XrEnvironmentBlendMode mode : modes) {
+    if (mode == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND) {
+      chosen = XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+    }
+  }
+  Log("environment blend: %s%s",
+      chosen == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND ? "alpha blend" : "opaque",
+      chosen == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND
+          ? " (the runtime's environment shows behind our layers)"
+          : "");
+  return chosen;
 }
 
 bool MainCaptureScreenRect(RECT& rect) {
@@ -3988,7 +4128,7 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
   if (!frameState.shouldRender) {
     XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
     end.displayTime = frameState.predictedDisplayTime;
-    end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end.environmentBlendMode = ChooseEnvironmentBlendMode();
     end.layerCount = 0;
     end.layers = nullptr;
     CheckXr(xrEndFrame(g_xr.session, &end), "xrEndFrame(present-no-render)");
@@ -4017,18 +4157,19 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     }
   }
 
-  if (faceLocked && g_mainLayer.active && AcquireBlitRelease(g_mainLayer)) {
-    float fovX = 90.0f;
-    float fovY = 90.0f;
-    if (frame.viewsValid && frame.viewCount > 0) {
-      const float x = (frame.views[0].fov.angleRight -
-                       frame.views[0].fov.angleLeft) * (180.0f / kPi);
-      const float y = (frame.views[0].fov.angleDown -
-                       frame.views[0].fov.angleUp) * (180.0f / kPi);
-      if (std::isfinite(x) && x > 1.0f && x < 179.0f) fovX = x;
-      if (std::isfinite(y) && y > 1.0f && y < 179.0f) fovY = y;
-    }
+  // Field of view, used by the face-locked game quad and the flat-mode skybox.
+  float fovX = 90.0f;
+  float fovY = 90.0f;
+  if (frame.viewsValid && frame.viewCount > 0) {
+    const float x = (frame.views[0].fov.angleRight -
+                     frame.views[0].fov.angleLeft) * (180.0f / kPi);
+    const float y = (frame.views[0].fov.angleDown -
+                     frame.views[0].fov.angleUp) * (180.0f / kPi);
+    if (std::isfinite(x) && x > 1.0f && x < 179.0f) fovX = x;
+    if (std::isfinite(y) && y > 1.0f && y < 179.0f) fovY = y;
+  }
 
+  if (faceLocked && g_mainLayer.active && AcquireBlitRelease(g_mainLayer)) {
     const float d = g_cfg.gameDistance;
     // The scale multiplies the FOV-fitted size, so >1 overscans past the edges of
     // the view and <1 leaves a border, without changing the distance.
@@ -4053,6 +4194,27 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
 
   if (!faceLocked && g_mainLayer.active &&
       AcquireBlitRelease(g_mainLayer, GrabSurface::Plane, true)) {
+    // Tron floor: flat mode only, world-locked so it is a fixed reference under
+    // the player rather than something glued to the head (which made people
+    // seasick with the skybox). 20 x 20 m, 2.5 m grid cells, 1.5 m below the eye.
+    if (g_floorLayer.active && AcquireBlitRelease(g_floorLayer)) {
+      const float floorSize = 20.0f;
+      XrCompositionLayerQuad floor = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+      floor.space = g_xr.baseSpace;
+      floor.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+      floor.subImage.swapchain = g_floorLayer.swapchain;
+      floor.subImage.imageRect.offset = {0, 0};
+      floor.subImage.imageRect.extent = {
+          static_cast<int32_t>(g_floorLayer.width),
+          static_cast<int32_t>(g_floorLayer.height)};
+      floor.subImage.imageArrayIndex = 0;
+      // Lay the quad flat: local +Z (its visible face) points up.
+      floor.pose.orientation = AxisAngleQuat({1.0f, 0.0f, 0.0f}, -kPi * 0.5f);
+      floor.pose.position = {0.0f, -1.50f, 0.0f};
+      floor.size = {floorSize, floorSize};
+      quads.push_back(floor);
+    }
+
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad.space = g_xr.baseSpace;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -4331,7 +4493,7 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
 
   XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
   end.displayTime = frameState.predictedDisplayTime;
-  end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  end.environmentBlendMode = ChooseEnvironmentBlendMode();
   end.layerCount = static_cast<uint32_t>(layers.size());
   end.layers = layers.empty() ? nullptr : layers.data();
 
@@ -4922,7 +5084,7 @@ void EndFrame(const XrFrameState& frameState, const FrameData& frame) {
   if (g_xr.headless) {
     XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
     end.displayTime = frameState.predictedDisplayTime;
-    end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end.environmentBlendMode = ChooseEnvironmentBlendMode();
     end.layerCount = 0;
     end.layers = nullptr;
     const XrResult er = xrEndFrame(g_xr.session, &end);
@@ -4936,7 +5098,7 @@ void EndFrame(const XrFrameState& frameState, const FrameData& frame) {
   if (!frameState.shouldRender) {
     XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
     end.displayTime = frameState.predictedDisplayTime;
-    end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end.environmentBlendMode = ChooseEnvironmentBlendMode();
     end.layerCount = 0;
     end.layers = nullptr;
     const XrResult er = xrEndFrame(g_xr.session, &end);
@@ -4972,7 +5134,7 @@ void EndFrame(const XrFrameState& frameState, const FrameData& frame) {
   if (!haveImage) {
     XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
     end.displayTime = frameState.predictedDisplayTime;
-    end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+    end.environmentBlendMode = ChooseEnvironmentBlendMode();
     end.layerCount = 0;
     end.layers = nullptr;
     const XrResult er = xrEndFrame(g_xr.session, &end);
@@ -5016,7 +5178,7 @@ void EndFrame(const XrFrameState& frameState, const FrameData& frame) {
 
   XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
   end.displayTime = frameState.predictedDisplayTime;
-  end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  end.environmentBlendMode = ChooseEnvironmentBlendMode();
   end.layerCount = 1;
   end.layers = layers;
   const XrResult er = xrEndFrame(g_xr.session, &end);
@@ -6156,7 +6318,8 @@ void PrintUsage() {
       "  -log PATH            Also write the console log to PATH.\n"
       "  -dump-frame PATH     Write the first composited frame that has the\n"
       "                       cursor in it as a 32-bit BMP, then continue.\n"
-      "  -no-outlines         Do not draw the white border around each panel.\n"
+      "  -outlines            Draw a white border around each captured panel\n"
+      "                       (off by default).\n"
       "  -flags-before-suffix  Put the 0.5 flags before the 9-float suffix.\n"
       "                       Compatibility with the literal brief/older parsers;\n"
       "                       the default matches the runtime (suffix, then flags).\n"
@@ -6374,6 +6537,8 @@ bool ParseArgs(int argc, char** argv) {
     } else if (EqualsCI(arg, "-log")) {
       if (!value(i, v)) return false;
       g_cfg.logPath = v;
+    } else if (EqualsCI(arg, "-outlines")) {
+      g_showOutlines = true;
     } else if (EqualsCI(arg, "-no-outlines")) {
       g_showOutlines = false;
     } else if (EqualsCI(arg, "-dump-frame")) {
@@ -7970,5 +8135,7 @@ int main(int argc, char** argv) {
   }
   return 0;
 }
+
+
 
 
