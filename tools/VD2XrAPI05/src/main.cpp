@@ -153,7 +153,7 @@ struct Config {
   bool flipY = false;
   bool flipZ = false;
   bool useStage = false;
-  bool haptics = false;
+  bool haptics = true;  // forward the mod's 7278 haptics to the controllers
   bool flagsBeforeSuffix = false;
   bool noXr = false;
   bool noHotkeys = false;
@@ -826,6 +826,11 @@ struct PanelInteraction {
   XrVector3f startRightLocal = {};
   bool wasGrabbing = false;
   uint64_t lastClickMs = 0;  // keeps the cursor still for the double-click window
+  int lastClickHand = -1;    // the hand that made that click; only it can repeat
+  long lastClickX = 0;       // where the first click of a pair actually landed
+  long lastClickY = 0;
+  bool swallowed[3] = {false, false, false};  // press handled as a synthesised
+                                              // double-click; nothing to release
   float currentScale = 1.0f;  // two-hand stretch, keeps dots with the edges
   XrPosef loggedPose = IdentityPose();
   XrExtent2Df loggedSize = {0.0f, 0.0f};
@@ -3119,6 +3124,12 @@ bool ClickMenuControlAt(float u, float v) {
   return false;
 }
 
+// A double-click must be one gesture, not two lucky clicks. Windows' own window
+// is tight for a laser aimed at 2 m, so a second primary press inside this
+// longer window is turned into a complete double-click at the exact pixel the
+// first click landed on.
+constexpr uint64_t kDoubleClickWindowMs = 700;
+
 void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
                    PanelInteraction& state, const char* name, HWND window,
                    bool useCaptureRect, GrabSurface surface,
@@ -3189,7 +3200,6 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
   // is frozen for the double-click window after a click: hand jitter between
   // the two presses otherwise moves it out of the double-click box and Windows
   // never reports a double-click.
-  const uint64_t clickNowMs = GetTickCount64();
   bool clickHeld = false;
   int clickOwnerHand = -1;
   for (int which = 0; which < 3; ++which) {
@@ -3198,14 +3208,6 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       if (clickOwnerHand < 0) clickOwnerHand = state.held[which];
     }
   }
-  const bool inClickWindow =
-      !clickHeld && state.lastClickMs != 0 &&
-      clickNowMs - state.lastClickMs <
-          static_cast<uint64_t>(GetDoubleClickTime());
-
-  int pointerHand = clickOwnerHand >= 0 ? clickOwnerHand : g_dominantHand;
-  const bool pointerHits = pointerHand == 0 ? leftHitPanel : rightHitPanel;
-
   // Dominance: the dominant hand owns the mouse and keeps it when lasers cross a
   // surface edge. Only an explicit action from a hand takes it - a trigger,
   // A/B, X/Y, or a stick scroll - and never while a button is held, so a drag
@@ -3222,29 +3224,57 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
     if (rightActs && !leftActs) g_dominantHand = 1;
   }
 
-  if (pointerMode && !inClickWindow && pointerHand >= 0 && pointerHits) {
-    POINT point = {};
-    const XrVector2f& uv = pointerHand == 0 ? leftUv : rightUv;
-    if (screenPoint(uv, point)) {
-      SetCursorPos(point.x, point.y);
-      g_cursorSurface = surface;  // this layer draws the cursor this frame
-      if (g_cfg.verbose) {
-        // Once a second: the surface, the hand, the UV, the pixel we asked for
-        // and the pixel Windows reports. A mismatch here is the mapping or the
-        // process DPI context; a match means the image and the pixel disagree.
-        static uint64_t lastCurs = 0;
-        const uint64_t now = GetTickCount64();
-        if (now - lastCurs >= 1000) {
-          lastCurs = now;
-          POINT actual = {};
-          GetCursorPos(&actual);
-          VLog("cursor: %s hand %s uv=(%.3f, %.3f) set=(%ld, %ld) now=(%ld, %ld)",
-               name, pointerHand == 0 ? "left" : "right", uv.x, uv.y, point.x,
-               point.y, actual.x, actual.y);
-        }
+  // Move the cursor to the pointer hand. Called AFTER the button state is
+  // updated, so the frame that releases a button already counts as "inside the
+  // double-click window" and freezes too - otherwise the cursor jumps to the
+  // current ray on release and the second click misses Windows' 4x4 px box.
+  auto updateHoverCursor = [&]() {
+    bool anyHeld = false;
+    for (int which = 0; which < 3; ++which) {
+      anyHeld |= state.held[which] >= 0;
+    }
+    if (!pointerMode) return;
+
+    // Freeze only when nothing is held: a held button IS a drag, and a drag must
+    // keep following the hand. The freeze exists for the gap between the two
+    // clicks of a double-click.
+    const uint64_t now = GetTickCount64();
+    if (!anyHeld && state.lastClickMs != 0 &&
+        now - state.lastClickMs <
+            static_cast<uint64_t>(GetDoubleClickTime())) {
+      return;
+    }
+
+    int hand = -1;
+    for (int which = 0; which < 3; ++which) {
+      if (state.held[which] >= 0) {
+        hand = state.held[which];
+        break;
       }
     }
-  }
+    if (hand < 0) hand = g_dominantHand;
+    if (!(hand == 0 ? leftHitPanel : rightHitPanel)) return;
+
+    POINT point = {};
+    const XrVector2f& uv = hand == 0 ? leftUv : rightUv;
+    if (!screenPoint(uv, point)) return;
+    SetCursorPos(point.x, point.y);
+    g_cursorSurface = surface;  // this layer draws the cursor this frame
+    if (g_cfg.verbose) {
+      // Once a second: the surface, the hand, the UV, the pixel we asked for and
+      // the pixel Windows reports. A mismatch here is the mapping or the process
+      // DPI context; a match means the image and the pixel disagree.
+      static uint64_t lastCurs = 0;
+      if (now - lastCurs >= 1000) {
+        lastCurs = now;
+        POINT actual = {};
+        GetCursorPos(&actual);
+        VLog("cursor: %s hand %s uv=(%.3f, %.3f) set=(%ld, %ld) now=(%ld, %ld)",
+             name, hand == 0 ? "left" : "right", uv.x, uv.y, point.x, point.y,
+             actual.x, actual.y);
+      }
+    }
+  };
 
   // Which hand's laser a press acts on: the pressing hand, which the dominance
   // rule above has just made dominant. If that laser is not on this surface
@@ -3364,6 +3394,34 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       if (heldBy < 0) heldBy = b.hand;
       if (!window || window != g_menuHwnd) g_mouseOwner[b.which] = b.hand;
 
+      // A late second press from the SAME hand becomes one clean double-click,
+      // at the exact pixel the first click landed on. Aiming a laser at 2 m
+      // cannot reliably land twice inside Windows' 4x4 px box, so the gesture is
+      // synthesised rather than hoped for; the physical press is swallowed. A
+      // press from the other hand is always a fresh single click.
+      const uint64_t pressNow = GetTickCount64();
+      const bool sameHand = state.lastClickHand == b.hand;
+      const uint64_t sinceClick =
+          state.lastClickMs != 0 && pressNow >= state.lastClickMs
+              ? pressNow - state.lastClickMs
+              : 0;
+      const bool menuSurface = window && window == g_menuHwnd;
+      if (b.which == 0 && !menuSurface && sameHand && state.lastClickMs != 0 &&
+          sinceClick > static_cast<uint64_t>(GetDoubleClickTime()) &&
+          sinceClick <= kDoubleClickWindowMs) {
+        state.swallowed[b.which] = true;
+        state.lastClickMs = 0;  // the gesture is consumed
+        SetCursorPos(state.lastClickX, state.lastClickY);
+        SendMouseButtonEx(true, 0);
+        SendMouseButtonEx(false, 0);
+        Sleep(20);  // keep the two clicks distinct for the OS
+        SendMouseButtonEx(true, 0);
+        SendMouseButtonEx(false, 0);
+        Log("click: double-click at (%ld, %ld) hand %s", state.lastClickX,
+            state.lastClickY, b.hand == 0 ? "left" : "right");
+        continue;
+      }
+
       // Our own menu window: click the control directly instead of relying on
       // the OS mouse reaching a window that is not foreground.
       if (window && window == g_menuHwnd) {
@@ -3380,14 +3438,23 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       // wherever the hover pointer happened to be - which is the whole "the
       // other hand is clicking" and "the click misses the arrow" report.
       if (b.which == 0) {
-        if (inClickWindow) {
-          // Second click of a double-click: keep the cursor exactly where the
-          // first one was, or jitter moves it out of the double-click box.
+        const bool withinOsWindow =
+            sameHand && state.lastClickMs != 0 &&
+            sinceClick <= static_cast<uint64_t>(GetDoubleClickTime());
+        if (withinOsWindow) {
+          // Second click inside Windows' own window: keep the cursor exactly
+          // where the first one was, or jitter moves it out of the box.
           g_dominantHand = b.hand;
         } else {
           claim(b.hand);
         }
-        state.lastClickMs = GetTickCount64();
+        state.lastClickMs = pressNow;
+        state.lastClickHand = b.hand;
+        POINT landed = {};
+        if (GetCursorPos(&landed)) {
+          state.lastClickX = landed.x;
+          state.lastClickY = landed.y;
+        }
       } else {
         claim(b.hand);
       }
@@ -3412,12 +3479,18 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       }
     } else if (held >= 0 &&
                !stillPressing(b.which, heldBy < 0 ? held : heldBy)) {
-      if (!window || window != g_menuHwnd) SendMouseButtonEx(false, b.which);
+      if (state.swallowed[b.which]) {
+        state.swallowed[b.which] = false;  // the press was a synthesised click
+      } else if (!window || window != g_menuHwnd) {
+        SendMouseButtonEx(false, b.which);
+      }
       if (g_mouseOwner[b.which] == held) g_mouseOwner[b.which] = -1;
       held = -1;
       heldBy = -1;
     }
   }
+
+  updateHoverCursor();
 
   // Grabs and clicks need the hand to be actually in use; hovering does not.
   // A held chord (grips + stick clicks) must not also start a grab: the owner
@@ -3439,8 +3512,8 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
   // moves it. Rays are not involved, so hands pointing away still grab it, and
   // a two-hand grab may start when only one of the two lasers is on the surface.
   const bool twoHandEligible =
-      leftGripRaw && rightGripRaw && leftFree && rightFree &&
-      (leftAllowed || rightAllowed || state.twoHand);
+      leftGripRaw && rightGripRaw && !g_gripChordLatched && leftFree &&
+      rightFree && (leftAllowed || rightAllowed || state.twoHand);
   if (twoHandEligible) {
     if (!state.twoHand) {
       state.twoHand = true;
@@ -4008,6 +4081,12 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
       AcquireBlitRelease(g_markerLayer)) {
     auto addMarker = [&](const HandFrame& hand, bool isLeft) {
       if (!hand.tracked) return;
+      // In immersive mode the hands are hidden unless they are over a panel:
+      // controller graphics floating over the game are noise there.
+      if (faceLocked) {
+        const GSurface routed = g_lastRoute[isLeft ? 0 : 1];
+        if (routed != GSurface::Panel && routed != GSurface::Menu) return;
+      }
       XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
       quad.space = g_xr.baseSpace;
       quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -4444,8 +4523,18 @@ void BuildHand(HandActions& actions, bool isLeft, XrTime time, bool actionsSynce
 
   out.triggerValue = ReadFloatAction(actions.triggerValue, actions.subactionPath);
   out.squeezeValue = ReadFloatAction(actions.squeezeValue, actions.subactionPath);
-  out.triggerClick = ReadBoolAction(actions.triggerClick, actions.subactionPath);
-  out.squeezeClick = ReadBoolAction(actions.squeezeClick, actions.subactionPath);
+  // Deadzone: a trigger or grip counts as pressed only past half travel. The
+  // runtime's own click booleans fire much earlier - on a light touch - which
+  // made grips grab (and gate the hand) while merely resting a finger on them.
+  // The boolean is still used if the runtime exposes no analog value at all.
+  out.triggerClick = actions.triggerValue != XR_NULL_HANDLE
+                         ? out.triggerValue > 0.5f
+                         : ReadBoolAction(actions.triggerClick,
+                                          actions.subactionPath);
+  out.squeezeClick = actions.squeezeValue != XR_NULL_HANDLE
+                         ? out.squeezeValue > 0.5f
+                         : ReadBoolAction(actions.squeezeClick,
+                                          actions.subactionPath);
   out.stickClick = ReadBoolAction(actions.stickClick, actions.subactionPath);
 
   if (isLeft) {
@@ -4890,16 +4979,20 @@ bool g_firstInputPacket = true;
 std::string g_lastInputRaw;
 uint16_t g_lastInputPort = 0;
 
-void ApplyHaptic(XrAction action, XrPath subaction, float frames,
+// Matches WinlatorXR's XrInputProcessHaptics: the two HMD_STATE floats are a
+// duration in MILLISECONDS (the runtime does ToXrTime(duration / 1000.0)),
+// amplitude is clamped to 1 and the frequency is 150 Hz. A 40 ms "click" sent as
+// frames/72 was the relay's own invention and did not match the device.
+void ApplyHaptic(XrAction action, XrPath subaction, float milliseconds,
                  const char* name) {
-  if (action == XR_NULL_HANDLE || frames <= 0.0f) return;
+  if (action == XR_NULL_HANDLE || milliseconds <= 0.0f) return;
   if (!g_xr.session || !IsRunningState(g_xr.state)) return;
 
-  const float clamped = std::clamp(frames, 1.0f, 360.0f);
+  const float clamped = std::clamp(milliseconds, 1.0f, 1000.0f);
   XrHapticVibration vibration = {XR_TYPE_HAPTIC_VIBRATION};
   vibration.duration =
-      static_cast<XrDuration>((clamped / 72.0f) * 1000000000.0f);
-  vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
+      static_cast<XrDuration>(clamped * 1000000.0f);  // ms -> ns
+  vibration.frequency = 150.0f;
   vibration.amplitude = 1.0f;
 
   XrHapticActionInfo info = {XR_TYPE_HAPTIC_ACTION_INFO};
@@ -4913,7 +5006,7 @@ void ApplyHaptic(XrAction action, XrPath subaction, float frames,
     RateLimitedLog("xrApplyHapticFeedback(%s) failed: %s", name,
                    XrResultText(r).c_str());
   } else {
-    VLog("haptic %s: %.0f frames", name, frames);
+    VLog("haptic %s: %.1f ms", name, milliseconds);
   }
 }
 
@@ -5947,7 +6040,8 @@ void PrintUsage() {
       "  -immersive           Send Immersive=T instead of F.\n"
       "  -sbs                 Send SBS=T instead of F.\n"
       "  -flipX -flipY -flipZ Mirror the final poses (diagnostic only).\n"
-      "  -haptics             Forward 7278 haptics to the controllers.\n"
+      "  -haptics             Forward 7278 haptics to the controllers (default).\n"
+      "  -no-haptics          Ignore 7278 haptics, for quiet desktop testing.\n"
       "  -present             Default: D3D11 session with a flat HMD presentation.\n"
       "  -tracking-only       Old headless relay: send tracking with no HMD image.\n"
       "  -game-window TITLE   Capture this game window at startup (title substring;\n"
@@ -6085,6 +6179,8 @@ bool ParseArgs(int argc, char** argv) {
       g_cfg.flipZ = true;
     } else if (EqualsCI(arg, "-haptics")) {
       g_cfg.haptics = true;
+    } else if (EqualsCI(arg, "-no-haptics")) {
+      g_cfg.haptics = false;
     } else if (EqualsCI(arg, "-present")) {
       g_cfg.present = true;
       g_cfg.forceGraphics = 2;

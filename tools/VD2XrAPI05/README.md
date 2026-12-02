@@ -1,4 +1,4 @@
-# VD2XrAPI05 — Virtual Desktop (VDXR) to XrAPI 0.5 relay
+﻿# VD2XrAPI05 â€” Virtual Desktop (VDXR) to XrAPI 0.5 relay
 
 A small Windows console relay that reads headset and controller tracking from
 Virtual Desktop's **VDXR** OpenXR runtime on the PC and sends it as **XrAPI
@@ -37,8 +37,8 @@ VD2XrAPI05.exe  ---> 127.0.0.1:7872  --->  the WinlatorXR mod on the PC
        +<--- 127.0.0.1:7728 XSERVER_INPUT (0.5) --+
 ```
 
-The relay builds the same two arrays the Java runtime builds — `getAxes()` and
-`getButtons()` — and passes them to an encoder. The wire string is never built
+The relay builds the same two arrays the Java runtime builds â€” `getAxes()` and
+`getButtons()` â€” and passes them to an encoder. The wire string is never built
 directly from OpenXR poses.
 
 The code mirrors the Java class layout:
@@ -113,7 +113,7 @@ the runtime's exact per-field precision and token order, and exercises the
    the Quest. Connect the headset to the PC.
 2. In **Streamer Options**, set **OpenXR Runtime** to **VDXR**.
 3. Open the performance overlay and confirm it says **Runtime VDXR**. If it
-   says SteamVR or Oculus, stop and fix that first — the relay will reject it.
+   says SteamVR or Oculus, stop and fix that first â€” the relay will reject it.
 4. Start `VD2XrAPI05.exe` (or `run.cmd`). It should print:
    - the runtime name (`VirtualDesktopXR`),
    - `VDXR detected: yes`,
@@ -151,17 +151,18 @@ VD2XrAPI05.exe [options]
 | `-immersive` | off | Send `Immersive=T` instead of `F`. |
 | `-sbs` | off | Send `SBS=T` instead of `F`. |
 | `-flipX -flipY -flipZ` | off | Mirror the final poses for diagnosis. Do not leave on. |
-| `-haptics` | off | Forward the first two 7278 floats as haptic durations. |
+| `-haptics` | **on** | Forward the first two 7278 floats as haptic durations. |
+| `-no-haptics` | off | Ignore the mod's haptics, for quiet desktop testing. |
 | `-flags-before-suffix` | off | Put the 0.5 flag token before the 9-float suffix (literal brief / older parser compatibility). The default is the runtime's suffix-then-flags order. |
 | `-no-xr` | off | Diagnostic: skip OpenXR entirely, send no tracking, but keep the 7278/7728 listeners for InputAPI testing. |
 | `-no-hotkeys` | off | Disable the Q/R/S console hotkeys; Ctrl+C still quits. Useful with `-forward-input`. |
 | `-low-cpu` | off | Sleep away most of `xrWaitFrame`'s busy wait. Cuts a tracking-only relay to ~20% of a core at the same rate; the presentation path stays busy inside VDXR's own compositor. |
-| `-log PATH` | — | Also write every console line to `PATH`. The file is opened share-read, so an agent or `Get-Content -Wait` can follow it while the relay runs. |
+| `-log PATH` | â€” | Also write every console line to `PATH`. The file is opened share-read, so an agent or `Get-Content -Wait` can follow it while the relay runs. |
 | `-headless` | auto | Require `XR_MND_headless`; fail if unavailable. |
 | `-d3d11` | auto | Require a D3D11 session with a dummy swapchain. |
 | `-verbose` | off | Raw 7278/InputAPI packets, raw sticks, extension list, wire sample, per-stage loop timings and main-thread CPU. |
-| `-selftest` | — | Print sample packets and run parser checks, then exit. |
-| `-help` | — | Usage. |
+| `-selftest` | â€” | Print sample packets and run parser checks, then exit. |
+| `-help` | â€” | Usage. |
 
 **Console keys:** `Q` quit, `R` recenter, `S` toggle sending. `-no-hotkeys`
 disables them (Ctrl+C still quits), which is useful when `-forward-input` is
@@ -181,7 +182,7 @@ There is no hard kill.
   direct per-eye presentation; the flags exist for testing the runtime-owned
   paths.
 - FOV is sent in **degrees**, matching the runtime's outbound FOV convention.
-  If your mod treats the inbound FOV as tangents, it will look wrong — fix the
+  If your mod treats the inbound FOV as tangents, it will look wrong â€” fix the
   mod or the test, not the default.
 - The wire uses the runtime's own **mixed precision**, not a uniform `%.3f`:
   poses `%.3f`, thumbsticks `%.1f`, IPD `%.4f`, FOV `%.2f`, and `HMD_SYNC` as
@@ -201,7 +202,7 @@ as composition layers while still sending tracking. `-tracking-only` (or
 | `-present` | on | Capture + present. Explicit, for scripts. |
 | `-tracking-only` | off | No HMD image; tracking only. |
 | `-game-window TITLE` | picker | Title substring to capture as the game view. `desktop`, `monitor` and `none` are special. |
-| `-game-hwnd 0x...` | — | Capture this HWND instead of matching a title (launcher helpers). |
+| `-game-hwnd 0x...` | â€” | Capture this HWND instead of matching a title (launcher helpers). |
 | `-game-monitor` | off | Project the whole primary monitor as the game view. |
 | `-no-picker` | off | Skip the startup picker; use the desktop when nothing was named. |
 | `-monitor N` | `0` | Monitor for the desktop/monitor fallback. |
@@ -209,7 +210,7 @@ as composition layers while still sending tracking. `-tracking-only` (or
 | `-screen-distance M` | `2.2` | Flat plane distance. |
 | `-screen-fov DEG` | `58` | Flat plane width in degrees. |
 | `-panel auto\|on\|off` | `auto` | VS Code/OpenCode panel quad. `auto` looks for a `Visual Studio Code` window and keeps looking if it appears later. |
-| `-panel-title TEXT` | — | Title substring for the panel window. |
+| `-panel-title TEXT` | â€” | Title substring for the panel window. |
 | `-panel-distance M` | `1.0` | Initial panel distance (closer than the plane). |
 | `-panel-ss N` | `1.5` | Panel texels per capture pixel (1.0-2.0). |
 | `-panel-width M` | `1.6` | Initial panel width. |
@@ -218,10 +219,10 @@ as composition layers while still sending tracking. `-tracking-only` (or
 | `-focus-panel` | off | Bring the panel window forward at startup. |
 | `-no-markers` | off | Hide every sprite: controller markers, lasers, the drawn cursor, the grab spheres and the grab debug frame. |
 | `-no-outlines` | off | Do not bake the 2 px white border into each captured panel image. |
-| `-dump-frame PATH` | — | Write the first composited frame that contains the cursor as a 32-bit BMP, then keep running. Diagnostic. |
-| `-no-hand-flip-z` | off | Do not apply the Quest 2-style 180° local-Z hand roll. |
-| `-list-windows` | — | Print visible top-level windows and exit. |
-| `-log PATH` | — | Also write the console log to `PATH`. |
+| `-dump-frame PATH` | â€” | Write the first composited frame that contains the cursor as a 32-bit BMP, then keep running. Diagnostic. |
+| `-no-hand-flip-z` | off | Do not apply the Quest 2-style 180Â° local-Z hand roll. |
+| `-list-windows` | â€” | Print visible top-level windows and exit. |
+| `-log PATH` | â€” | Also write the console log to `PATH`. |
 
 How it draws:
 
@@ -231,7 +232,7 @@ How it draws:
   FOV. The chord is **L + R grip and thumbstick click at the same time**, and it
   toggles back to the flat desktop. `MODE_VR` from the mod is logged but no
   longer drives the presentation.
-- The flat plane is a panel in fixed space - a 58° wide screen 2.2 m away -
+- The flat plane is a panel in fixed space - a 58Â° wide screen 2.2 m away -
   and behaves exactly like the VS Code panel: grab it, scale it, turn it, push
   it. A `-game-window` capture is only attached **once the mod sends a packet**,
   so a launcher or auto-updater that shares the game's title is not presented.
@@ -240,7 +241,7 @@ How it draws:
   stream allows.
 - **Grip** grabs a surface and moves it; **grip + thumbstick** pushes it away or
   pulls it closer; **both grips** move/scale/turn it - one hand forward yaws,
-  one hand up pitches, twisting in its plane rolls (2° rotation and 5% scale
+  one hand up pitches, twisting in its plane rolls (2Â° rotation and 5% scale
   dead zones, and a depth split over 6 cm suppresses zoom). A hand holding a
   grab owns that surface until it lets go.
 - **Without a grip**, pointing a laser at a surface: trigger = left click,
@@ -516,7 +517,7 @@ Expected ASCII float fields:
 L_HAPTICS R_HAPTICS MODE_VR MODE_3D HMD_FOVX HMD_FOVY
 ```
 
-- `L_HAPTICS` / `R_HAPTICS`: vibration duration in frames.
+- `L_HAPTICS` / `R_HAPTICS`: vibration duration in **milliseconds**, exactly as WinlatorXR's `XrInputProcessHaptics` treats it.
 - `MODE_VR`: `0` disabled, `1` VR, `2` screen mode, `3` screen mode with
   head tracking mapped to mouse.
 - `MODE_3D`: `0` no 3D, `1` SBS, `2` AER, `-1` user controlled.
@@ -526,10 +527,10 @@ The relay **logs** the mode values and keeps sending tracking. It does not
 render, so `MODE_VR`/`MODE_3D` cannot change its output. The last values are
 shown once per second. In verbose mode the raw packet is logged.
 
-With `-haptics`, the first two values are forwarded with
-`xrApplyHapticFeedback` (duration = frames / 72, clamped to 1..360 frames).
-Haptics are off by default because a mod that keeps topping up a vibration can
-be startling during a desktop test.
+The first two values are forwarded with `xrApplyHapticFeedback`: duration =
+the value in milliseconds (clamped 1..1000), frequency 150 Hz, amplitude 1, the
+same parameters the device runtime uses. This is **on by default**;
+`-no-haptics` turns it off for quiet desktop testing.
 
 ---
 
@@ -635,8 +636,8 @@ The mapping assumes a **US layout**.
 | 115-117 | `KEY_END`, `KEY_DOWN`, `KEY_NEXT` | End / Down / Page Down |
 | 118-119 | `KEY_INSERT`, `KEY_DEL` | `VK_INSERT`, `VK_DELETE` |
 
-The real `XKeycode.java` table ends at `KEY_DEL(119)`, so anything else —
-including 127 — is `KEY_NONE`: logged and skipped. The relay's table is the
+The real `XKeycode.java` table ends at `KEY_DEL(119)`, so anything else â€”
+including 127 â€” is `KEY_NONE`: logged and skipped. The relay's table is the
 authoritative one, not a superset.
 
 Mouse mapping:
@@ -701,7 +702,7 @@ Expected token counts: **32** for 0.4, **41** for 0.5.
 ### 11.4 InputAPI quirks
 
 With the relay running in 0.5 mode (or with `-no-xr` if no headset is
-connected — it keeps the receive ports open and sends no tracking):
+connected â€” it keeps the receive ports open and sends no tracking):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\test\send_inputapi.ps1
@@ -727,7 +728,7 @@ reaches Windows; with it, the mapped input arrives with a 50 ms hold.
 1. Run the mod in a Virtual Desktop desktop window, not in SteamVR.
 2. Verify the mod camera follows the headset.
 3. Verify each controller moves the expected hand.
-4. Verify both thumbsticks are analog and that directions trigger at ±0.7
+4. Verify both thumbsticks are analog and that directions trigger at Â±0.7
    after the 0.15 deadzone.
 5. Verify all 19 booleans toggle in the relay console's `last=` field and in
    the mod.
@@ -796,7 +797,7 @@ The whole presentation path can be checked with the headset sitting still:
   no `vr`/`sbs` flag file. This is a relay, not a container runtime.
 - **`MODE_VR = 0` does not stop the relay.** The real runtime would stop
   sending. The relay keeps sending so a developer can keep watching tracking.
-- **Haptics are opt-in and approximate.** Duration is frames / 72, not the
+- **Haptics are on by default.** The two floats are milliseconds, matching the
   actual 72-90 Hz frame clock.
 - **InputAPI forwarding is opt-in, US-layout, focused-window only**, and a
   `K` or `M` message blocks the frame loop for 50 ms while it holds the keys.
@@ -874,16 +875,16 @@ tools/VD2XrAPI05/
 
 Protocol facts were taken from:
 
-1. `XrVersion01.java` through `XrVersion05.java` (cmod_bionic) — the actual
+1. `XrVersion01.java` through `XrVersion05.java` (cmod_bionic) â€” the actual
    encode chain, including `%.3f`/`%.1f`/`%.4f`/`%.2f`/`%d` and `getFlags()`.
-2. `XrInput.java` — `encode(...) + getFlags()`, which proves the 0.5 suffix
+2. `XrInput.java` â€” `encode(...) + getFlags()`, which proves the 0.5 suffix
    comes **before** the flag token.
-3. `xrapi05.html` — field names only, not packet order.
-4. `XrActivity.java` — lifecycle only.
-5. `XrAPIUDPTester` — parsing style, opposite direction.
-6. `SixDOFinator` (`ReadPosData.cs`) — `int.TryParse` on `HMD_SYNC`, the
+3. `xrapi05.html` â€” field names only, not packet order.
+4. `XrActivity.java` â€” lifecycle only.
+5. `XrAPIUDPTester` â€” parsing style, opposite direction.
+6. `SixDOFinator` (`ReadPosData.cs`) â€” `int.TryParse` on `HMD_SYNC`, the
    evidence that the sync token must be an integer.
-7. `Shogo-VR-WXR`, `HaloCEWXR` and `xops-bak` — real 0.4 parsers used to check
+7. `Shogo-VR-WXR`, `HaloCEWXR` and `xops-bak` â€” real 0.4 parsers used to check
    prefix tolerance and button-string handling.
 
 `xrapi.html` is V0.6 and was deliberately not used. The X11 keycode table was
@@ -892,3 +893,6 @@ the `K,50,38` / `M` examples come from `XKeycode.cs` and the InputAPI notes in
 `Docs/general_wxr/WINLATORXR_DESC.md`.
 
 Nothing here is verified on hardware until the owner runs it with a headset.
+
+
+
