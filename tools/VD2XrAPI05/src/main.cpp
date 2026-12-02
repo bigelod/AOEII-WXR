@@ -171,8 +171,8 @@ struct Config {
   bool forceGameMonitor = false;  // project the full monitor as the game layer
   int monitor = 0;
   float screenDistance = 2.2f;  // flat desktop plane distance
-  float captureGamma = 1.15f;   // darkens captures to offset compositor washout
-  float captureScale = 0.92f;
+  float captureGamma = 1.28f;   // darkens captures to offset compositor washout
+  float captureScale = 0.84f;
   float gameDistance = 0.40f;   // face-locked quad distance; below 0.019 m is black
   float gameScale = 1.0f;       // face-locked quad size, >1 overscans the view
   float screenFov = 58.0f;     // flat plane width in degrees
@@ -2216,9 +2216,10 @@ bool CreateFloorTexture() {
   constexpr int size = 1024;
   constexpr int cells = 16;  // 1 m squares on the 16 m floor
   constexpr int cell = size / cells;
-  // Neon: a white-hot core with a Gaussian green halo, rather than a hard line.
-  constexpr float sigma = 3.0f;
-  constexpr float coreRadius = 1.5f;
+  // Battlezone-style vector display: a 1 px bright vector with a wide phosphor
+  // halo, rather than a fat neon tube.
+  constexpr float sigma = 5.0f;
+  constexpr float coreRadius = 0.75f;
   std::vector<uint32_t> pixels(static_cast<size_t>(size) * size, 0xFF000000u);
 
   for (int y = 0; y < size; ++y) {
@@ -2235,18 +2236,17 @@ bool CreateFloorTexture() {
       const float glow = 1.0f - (1.0f - gx) * (1.0f - gy);
       const float core = (dx < coreRadius || dy < coreRadius) ? 1.0f : 0.0f;
       const float intensity =
-          std::clamp(std::max(core, glow * 0.9f), 0.0f, 1.0f);
+          std::clamp(std::max(core, glow * 0.9f), 0.0f, 1.0f) * 0.65f;
       if (intensity <= 0.004f) continue;  // black between the lines
 
-      // Matrix green: no red at all, and the core only brightens the green
-      // instead of turning it white.
+      // Vector green: thin bright core, phosphor halo, no red except the core.
       const float coreBoost = core;
       const uint32_t r =
-          static_cast<uint32_t>((coreBoost * 90.0f) * intensity);
+          static_cast<uint32_t>((coreBoost * 40.0f) * intensity);
       const uint32_t g =
-          static_cast<uint32_t>((200.0f + coreBoost * 55.0f) * intensity);
+          static_cast<uint32_t>((175.0f + coreBoost * 70.0f) * intensity);
       const uint32_t b =
-          static_cast<uint32_t>((55.0f + coreBoost * 75.0f) * intensity);
+          static_cast<uint32_t>((30.0f + coreBoost * 50.0f) * intensity);
       pixels[static_cast<size_t>(y) * size + x] =
           (255u << 24) | (r << 16) | (g << 8) | b;
     }
