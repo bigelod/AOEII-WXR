@@ -291,3 +291,22 @@ its own shell.
   `click: ignored, owner busy (surface â€¦)`.
 - `watchdog: no frame progress for N s â€¦` when the loop stalls.
 - `-verbose` adds per-stage `loop us/frame` timings and main-thread CPU.
+
+### Presentation polish (later on 2026-12-02)
+
+- **Captures are darkened** in the capture pixel shader only (pow(gamma) * scale,
+  default 1.28 / 0.84): VDXR lifts midtones and greys the blacks, and only UNORM
+  swapchain formats are offered. Cursor, sprites and the floor use a different
+  shader, so their colours stay exact. -capture-gamma / -capture-scale tune it
+  live. Measured first: the composited layer is byte-identical to a screen grab,
+  so the washout is the compositor's, not the relay's.
+- **A wireframe floor** replaced the head-locked skybox (which made the owner
+  seasick). 10 m square, 2 m cells, 1 px vector core with a 2 px Gaussian halo,
+  dark green, 1.5 m below the eye, world-locked, flat mode only: the player's
+  only fixed reference in a world of face-locked quads.
+- **Immersive quad** has scale (0.90-1.25) and distance (0.25-1.00 m, default
+  0.40) sliders. A laser click sets a slider; the thumbstick nudges it.
+- **Triggers and grips** count as pressed past 0.5 of their analog travel.
+- **Haptics** are on by default and use the device's millisecond semantics.
+- **Double-click** is synthesised from the same hand within 700 ms, at the exact
+  pixel of the first click.
