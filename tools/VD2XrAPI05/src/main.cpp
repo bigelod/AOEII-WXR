@@ -2903,9 +2903,26 @@ void ApplyLayoutForMode(bool vr) {
 
 // VR off: remember where the panel was left, restore the flat layout and write
 // both presets. VR on: put the panel back where it was in VR.
+// Any deliberate mode change ends the current manipulation: the grips are still
+// held while the chord is held, and without this the panel keeps following them
+// after the mode has already changed.
+void CancelManipulation() {
+  auto clear = [](PanelInteraction& state) {
+    state.dragging = false;
+    state.dragHand = -1;
+    state.twoHand = false;
+  };
+  clear(g_panelInteraction);
+  clear(g_planeInteraction);
+  clear(g_menuInteraction);
+  g_leftGrab = GrabSurface::None;
+  g_rightGrab = GrabSurface::None;
+}
+
 void SetVrMode(bool on) {
   if (on == g_vrMode) return;
 
+  CancelManipulation();
   if (on) {
     g_vrMode = true;
     ApplyLayoutForMode(true);
@@ -7783,6 +7800,9 @@ void OpenMenuWindow() {
 // Chord entry point: opens the menu window, or closes it the same way the
 // caption X does (including the unsaved-changes confirmation).
 void ToggleMenuWindow() {
+  // The chord is pressed while the grips may still be dragging something: the
+  // menu is a mode change, so end any manipulation first.
+  CancelManipulation();
   if (!g_menuHwnd || !IsWindow(g_menuHwnd) || !IsWindowVisible(g_menuHwnd)) {
     OpenMenuWindow();
     return;
