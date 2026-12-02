@@ -836,6 +836,15 @@ struct PanelInteraction {
   int lastClickHand = -1;    // the hand that made that click; only it can repeat
   long lastClickX = 0;       // where the first click of a pair actually landed
   long lastClickY = 0;
+
+  // Click or drag? A press is armed until the hand either moves past the 6DOF
+  // deadzone (a drag, dispatched immediately) or is released inside it (a click,
+  // dispatched at the press point). Flat-mode mouse only.
+  bool armed[3] = {false, false, false};
+  bool downSent[3] = {false, false, false};
+  XrVector3f pressAim[3] = {};
+  long pressX[3] = {};
+  long pressY[3] = {};
   bool swallowed[3] = {false, false, false};  // press handled as a synthesised
                                               // double-click; nothing to release
   float currentScale = 1.0f;  // two-hand stretch, keeps dots with the edges
@@ -3366,6 +3375,10 @@ bool ClickMenuControlAt(float u, float v) {
 // first click landed on.
 constexpr uint64_t kDoubleClickWindowMs = 700;
 
+// Hand travel that turns an armed press into a drag. Below this, the trigger is a
+// click and is dispatched on release, so hand jitter cannot nudge a desktop icon.
+constexpr float kClickDragMetres = 0.015f;
+
 void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
                    PanelInteraction& state, const char* name, HWND window,
                    bool useCaptureRect, GrabSurface surface,
@@ -3466,10 +3479,17 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
   // current ray on release and the second click misses Windows' 4x4 px box.
   auto updateHoverCursor = [&]() {
     bool anyHeld = false;
+    bool armedWaiting = false;
     for (int which = 0; which < 3; ++which) {
       anyHeld |= state.held[which] >= 0;
+      if (state.armed[which] && !state.downSent[which]) armedWaiting = true;
     }
     if (!pointerMode) return;
+
+    // While a press is still "armed" the cursor stays exactly on the press point:
+    // if the hand never leaves the deadzone the click must land there, not where
+    // the hand drifted to.
+    if (armedWaiting) return;
 
     // Freeze only when nothing is held: a held button IS a drag, and a drag must
     // keep following the hand. The freeze exists for the gap between the two
@@ -3695,9 +3715,23 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
         claim(b.hand);
       }
 
-      SendMouseButtonEx(true, b.which);
+      // Arm the press instead of committing it: if the hand stays inside the
+      // 6DOF deadzone this becomes a clean click on release (at the press point),
+      // and only past the deadzone does it commit as a drag. Flat-mode mouse
+      // only - the menu path above has already returned.
+      state.armed[b.which] = true;
+      state.downSent[b.which] = false;
+      state.pressAim[b.which] = (b.hand == 0 ? frame.left : frame.right).aim.position;
+      {
+        POINT at = {};
+        if (GetCursorPos(&at)) {
+          state.pressX[b.which] = at.x;
+          state.pressY[b.which] = at.y;
+        }
+      }
+
       if (window == nullptr) {
-        Log("click: desktop button %d hand %s", b.which,
+        Log("click: desktop button %d hand %s (armed)", b.which,
             b.hand == 0 ? "left" : "right");
       }
       if (g_cfg.verbose) {
@@ -3718,11 +3752,43 @@ void UpdateSurface(const FrameData& frame, XrPosef& pose, XrExtent2Df& size,
       if (state.swallowed[b.which]) {
         state.swallowed[b.which] = false;  // the press was a synthesised click
       } else if (!window || window != g_menuHwnd) {
-        SendMouseButtonEx(false, b.which);
+        if (state.downSent[b.which]) {
+          SendMouseButtonEx(false, b.which);  // end the drag
+        } else if (state.armed[b.which]) {
+          // Never left the deadzone: a click at the press point, not a 1-2 px
+          // drag that nudges whatever was under the cursor.
+          SetCursorPos(state.pressX[b.which], state.pressY[b.which]);
+          SendMouseButtonEx(true, b.which);
+          SendMouseButtonEx(false, b.which);
+        }
       }
+      state.armed[b.which] = false;
+      state.downSent[b.which] = false;
       if (g_mouseOwner[b.which] == held) g_mouseOwner[b.which] = -1;
       held = -1;
       heldBy = -1;
+    }
+  }
+
+  // Commit an armed press as a drag once the hand leaves the deadzone.
+  for (int which = 0; which < 3; ++which) {
+    if (!state.armed[which] || state.downSent[which]) continue;
+    const int hand = state.heldBy[which] >= 0 ? state.heldBy[which]
+                                              : state.held[which];
+    if (hand < 0) continue;
+    const HandFrame& h = hand == 0 ? frame.left : frame.right;
+    const float travel =
+        VecLength(VecSub(h.aim.position, state.pressAim[which]));
+    if (travel <= kClickDragMetres) continue;
+
+    // Move to where the hand is now and send the press: from here it is a drag.
+    const XrVector2f& uv = hand == 0 ? leftUv : rightUv;
+    POINT now = {};
+    if (screenPoint(uv, now)) SetCursorPos(now.x, now.y);
+    SendMouseButtonEx(true, which);
+    state.downSent[which] = true;
+    if (g_cfg.verbose) {
+      VLog("drag %s: button %d after %.3f m", name, which, travel);
     }
   }
 
@@ -4221,7 +4287,15 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
     const float height = 2.0f * d * std::tan(fovY * (kPi / 360.0f)) * scale;
 
     XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-    quad.space = g_xr.viewSpace;  // head-locked: stuck to the face
+    // Face-locked but ROLL-FREE. In view space the quad inherits the head's roll,
+    // and a mod that also rolls its own camera from the same pose (XOPS does)
+    // ends up double-rolled: the image shears against the quad. Following the
+    // head's position, yaw and pitch with world-up kept as the quad's up gives the
+    // "window in front of my face" the owner expects, and the game owns the roll.
+    const XrVector3f forward =
+        QuatRotate(frame.hmd.orientation, {0.0f, 0.0f, -1.0f});
+    const XrVector3f centre = VecAdd(frame.hmd.position, VecScale(forward, d));
+    quad.space = g_xr.baseSpace;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad.subImage.swapchain = g_mainLayer.swapchain;
     quad.subImage.imageRect.offset = {0, 0};
@@ -4229,8 +4303,11 @@ void EndFramePresent(const XrFrameState& frameState, const FrameData& frame) {
         static_cast<int32_t>(g_mainLayer.width),
         static_cast<int32_t>(g_mainLayer.height)};
     quad.subImage.imageArrayIndex = 0;
-    quad.pose = IdentityPose();
-    quad.pose.position = {0.0f, 0.0f, -d};
+    quad.pose.position = centre;
+    // LookAtQuat gives +Z toward the head (the side a quad draws on) with world
+    // up as +Y, so no roll is carried over.
+    quad.pose.orientation = LookAtQuat(centre, frame.hmd.position);
+    NormalizeQuat(quad.pose.orientation);
     quad.size = {width, height};
     quads.push_back(quad);
   }
