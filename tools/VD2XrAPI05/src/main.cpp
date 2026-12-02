@@ -174,6 +174,7 @@ struct Config {
   float captureGamma = 1.28f;   // darkens captures to offset compositor washout
   float captureScale = 0.84f;
   float gameDistance = 0.40f;   // face-locked quad distance; below 0.019 m is black
+  bool gameScaleGiven = false;   // -game-scale / -game-distance override the file
   float gameScale = 1.0f;       // face-locked quad size, >1 overscans the view
   float screenFov = 58.0f;     // flat plane width in degrees
   std::string panelMode = "auto";  // auto | on | off
@@ -923,6 +924,12 @@ struct LayoutPresets {
   XrPosef planePose = IdentityPose();
   XrExtent2Df planeSize = {0.0f, 0.0f};
   XrPosef anchorPose = IdentityPose();
+  // Presentation preferences, saved with the rig: the immersive quad's size and
+  // distance and whether the two-hand grab frame is drawn.
+  bool havePrefs = false;
+  float gameScale = 1.0f;
+  float gameDistance = 0.40f;
+  bool showGrabFrame = true;
 };
 LayoutPresets g_savedLayout;
 bool g_savedLayoutApplied = false;
@@ -2773,6 +2780,8 @@ bool SaveLayout(const char* path, const LayoutPresets& layout) {
                layout.anchorPose.position.z, layout.anchorPose.orientation.x,
                layout.anchorPose.orientation.y, layout.anchorPose.orientation.z,
                layout.anchorPose.orientation.w);
+  std::fprintf(file, "prefs %.3f %.3f %d\n", layout.gameScale,
+               layout.gameDistance, layout.showGrabFrame ? 1 : 0);
   std::fclose(file);
   Log("layout: saved to '%s'", path);
   return true;
@@ -2821,6 +2830,18 @@ bool LoadLayout(const char* path, LayoutPresets& out) {
         loaded.planePose = pose;
         loaded.planeSize = size;
         havePlane = true;
+      }
+    } else if (std::strcmp(key, "prefs") == 0) {
+      float scale = 1.0f;
+      float distance = 0.40f;
+      int grabFrame = 1;
+      const int got = std::fscanf(file, "%f %f %d", &scale, &distance, &grabFrame);
+      if (got == 3 && scale >= 0.5f && scale <= 2.0f && distance >= 0.05f &&
+          distance <= 2.0f) {
+        loaded.gameScale = scale;
+        loaded.gameDistance = distance;
+        loaded.showGrabFrame = grabFrame != 0;
+        loaded.havePrefs = true;
       }
     } else if (std::strcmp(key, "anchor") == 0) {
       const int got = std::fscanf(
@@ -2991,6 +3012,11 @@ void SaveCurrentLayoutToFile() {
     g_savedLayout.planePose = g_mainLayer.pose;
     g_savedLayout.planeSize = g_mainLayer.size;
   }
+  // Presentation preferences are saved with the rig, whichever mode we are in.
+  g_savedLayout.gameScale = g_cfg.gameScale;
+  g_savedLayout.gameDistance = g_cfg.gameDistance;
+  g_savedLayout.showGrabFrame = g_showGrabFrame;
+  g_savedLayout.havePrefs = true;
 
   SaveLayout(LayoutFilePath().c_str(), g_savedLayout);
 }
@@ -6580,6 +6606,7 @@ bool ParseArgs(int argc, char** argv) {
         Log("bad -game-distance value '%s'", v.c_str());
         return false;
       }
+      g_cfg.gameScaleGiven = true;
     } else if (EqualsCI(arg, "-capture-gamma")) {
       if (!value(i, v) || !ParseFloatValue(v, g_cfg.captureGamma) ||
           g_cfg.captureGamma < 0.5f || g_cfg.captureGamma > 3.0f) {
@@ -6598,6 +6625,7 @@ bool ParseArgs(int argc, char** argv) {
         Log("bad -game-scale value '%s'", v.c_str());
         return false;
       }
+      g_cfg.gameScaleGiven = true;
     } else if (EqualsCI(arg, "-screen-fov")) {
       if (!value(i, v) || !ParseFloatValue(v, g_cfg.screenFov) ||
           g_cfg.screenFov < 10.0f || g_cfg.screenFov > 170.0f) {
@@ -7398,6 +7426,21 @@ void UpdateLayoutButtons() {
                    SizeNear(g_mainLayer.size, g_savedLayout.planeSize));
     }
   }
+  // Presentation preferences count as part of "the layout": the sliders and the
+  // grab-frame toggle are saved with it.
+  const float savedScale = g_savedLayout.havePrefs ? g_savedLayout.gameScale
+                                                   : 1.0f;
+  const float savedDistance = g_savedLayout.havePrefs
+                                  ? g_savedLayout.gameDistance
+                                  : 0.40f;
+  const bool savedFrame =
+      g_savedLayout.havePrefs ? g_savedLayout.showGrabFrame : true;
+  if (std::fabs(g_cfg.gameScale - savedScale) > 0.001f ||
+      std::fabs(g_cfg.gameDistance - savedDistance) > 0.005f ||
+      g_showGrabFrame != savedFrame) {
+    modified = true;
+  }
+
   EnableWindow(g_menuSave, modified ? TRUE : FALSE);
 }
 
@@ -8198,6 +8241,18 @@ int main(int argc, char** argv) {
   // A saved rig layout (if any) overrides the built-in defaults.
   LoadLayout(LayoutFilePath().c_str(), g_savedLayout);
 
+  // Presentation preferences saved with the rig. Command-line flags win, so a
+  // scripted run is not silently overridden by an old file.
+  if (g_savedLayout.havePrefs) {
+    if (!g_cfg.gameScaleGiven) {
+      g_cfg.gameScale = g_savedLayout.gameScale;
+      g_cfg.gameDistance = g_savedLayout.gameDistance;
+    }
+    g_showGrabFrame = g_savedLayout.showGrabFrame;
+    Log("layout: prefs scale %.2f, distance %.2f m, grab frame %s",
+        g_cfg.gameScale, g_cfg.gameDistance, g_showGrabFrame ? "on" : "off");
+  }
+
   // -low-cpu needs 1 ms sleep granularity, or every sleep rounds up to a
   // display tick and the loop drops to half rate.
   if (g_cfg.lowCpu) timeBeginPeriod(1);
@@ -8270,6 +8325,7 @@ int main(int argc, char** argv) {
   }
   return 0;
 }
+
 
 
 
