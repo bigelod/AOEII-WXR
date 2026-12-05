@@ -257,15 +257,22 @@ Six values, space-separated:
 <L haptic> <R haptic> <MODE_VR> <MODE_3D> <FOV x> <FOV y>
 ```
 
-- **haptics** - **[spec] vibration duration in frames**, per hand. Not an
-  amplitude, which is what this document said before the spec was checked:
-  you are telling the runtime *how long to buzz*, not how hard. A small value
-  is a click; a larger one is a rumble. It also explains the parser quirk
-  below - zero means "nothing to add" rather than "stop".
+- **haptics** - **[runtime, verified 2026-12-02] amplitude/level**, per hand,
+  not a duration. The runtime reads the 7278 value in `XrHaptics.java` and
+  passes it as vibration **intensity** to `vibrateController(1, i, value)`.
+  On current `main` that becomes a 1 ms pulse at `min(value, 1)` amplitude and
+  the Java side decays the stored value by `0.1` per frame; on the public
+  `cmod_bionic` branch the fixed internal pulse is 1 s and the amplitude is
+  passed through. Either way, a larger value is a stronger buzz, not a longer
+  one, and sending the value every frame sustains it. The parser stores only
+  values greater than zero, so `0` leaves the previous level in place to decay
+  rather than clearing it at once.
 
-  For "buzz while the gun is firing", keep topping the duration up each frame
-  while that is true. HWXR and XeRxKEYs both decay a local value and keep
-  sending the decreasing number, which fits this model.
+  This corrects the earlier "duration in frames" claim: the native
+  `XrInputProcessHaptics` does have a `VibrationChannelDuration`, but it is
+  filled from the Java caller's fixed duration, not from the 7278 value. HWXR
+  and XeRxKEYs' local decay still works because they keep re-sending a
+  decreasing level; it is not a frame-duration contract.
 **[spec] MODE_VR** - four values, not two:
 
 | Value | Meaning |

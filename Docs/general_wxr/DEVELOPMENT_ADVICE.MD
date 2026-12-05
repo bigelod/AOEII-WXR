@@ -110,8 +110,11 @@ relay makes them cost a sentence instead of a deploy.
   time goes.
 - **The sync pixel.** The relay does not render the game's frame and does not
   echo a red pixel; the mod must still draw and verify it on device.
-- **SBS/AER presentation.** The relay presents a flat or face-locked quad, not
-  the runtime's stereo modes.
+- **SBS/AER presentation is not the runtime's.** With the mod's window
+  captured (`-game-window`), the relay splits SBS halves and holds AER eyes
+  as flat per-eye quads in immersive, reading the sync pixel for the AER eye
+  (never drawing one, never projecting/reprojecting). On a desktop capture
+  it stays mono. Stereo comfort and pacing still belong to the device.
 - **Anything DRM-shaped.** The relay is a tracker relay. It has no path for
   authentication and must never grow one.
 

@@ -155,11 +155,15 @@ as the runtime does - while the mod is still an ordinary desktop window.
 It is the step between the synthetic tester and the headset: real poses, real
 buttons, real tracking loss, and the exact wire format, all without a deploy.
 It also consumes `7278` and `7728`, so haptics, mode changes and InputAPI
-messages take their real path.
+messages take their real path. A bare launch shows the whole desktop with no
+prompt; presenting the mod's AER/SBS content in immersive (sync pixel read,
+Force Monocular VR included) needs the mod's own window captured with
+`-game-window`, not the desktop.
 
 Requirements are non-negotiable: Virtual Desktop + VDXR active (it refuses
-SteamVR and the Oculus runtime by name), and 0.4/0.5 only - no sync pixel, so
-that still has to be verified on device. Full setup, log contract, flag matrix
+SteamVR and the Oculus runtime by name), and 0.4/0.5 only - no *drawn* sync
+pixel (it reads `(5,5)` only to pick the AER eye), so sync still has to be
+verified on device. Full setup, log contract, flag matrix
 and the closed-loop recipe: **[VD2XRAPI05.md](VD2XRAPI05.md)**.
 
 Two things about it generalise beyond the tool. Windows Graphics Capture is

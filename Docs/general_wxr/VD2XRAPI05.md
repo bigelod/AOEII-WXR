@@ -32,7 +32,8 @@ X server, no graphics translation. It replaces exactly one thing: the source of
 the XrAPI packet. Everything downstream of the packet is your mod, unmodified.
 
 Scope is hard: **0.4 and 0.5 only.** No 0.6/0.7, no locate spaces, no binary
-packets, no `Z:/tmp/xr` handshake, no sync pixel. A port that needs those is
+packets, no `Z:/tmp/xr` handshake, no *drawn* sync pixel (the relay reads
+`(5,5)` only to pick the AER eye in immersive presentation). A port that needs those is
 testing something this tool does not carry, and the sync pixel in particular
 must still be verified on device.
 
@@ -63,7 +64,10 @@ answers "does it feel right", which stays a hardware question.
 3. Launch it. `run.cmd` starts it **in its own console window**, with
    `-log VD2XrAPI05.log`, which is what you want: the relay then has a taskbar
    button the owner can close, and closing it cannot take the agent's shell
-   with it.
+   with it. **A bare launch (no parameters, `run.cmd` or double-clicked exe)
+   opens straight onto the whole desktop - no window prompt.** For a specific
+   game pass `-game-window "TITLE"` (quote titles containing spaces), or
+   `-picker` to get the old numbered startup prompt back.
 4. Start the mod as a normal desktop window and stream the desktop. Never route
    it through SteamVR or the Oculus runtime - the relay checks
    `xrGetInstanceProperties().runtimeName` and refuses anything that is not
@@ -111,15 +115,21 @@ Quest -> Virtual Desktop stream -> VDXR (OpenXR runtime on the PC)
   a window with Windows Graphics Capture and draws it into the headset as an
   OpenXR composition quad, plus a floating VS Code/OpenCode panel and controller
   markers/lasers. That is what makes the loop feel like a device run: you look
-  through the headset at the mod, and at your editor beside it. `-tracking-only`
-  (or `-headless`) gives the old no-image behaviour.
+  through the headset at the mod, and at your editor beside it. `-no-display`
+  (or `-tracking-only`/`-headless`) gives the old no-image behaviour - only on
+  explicit request, never automatically. In that mode the tray icon stays with
+  tooltip "Running VD2XrAPI in non-display mode", and right-clicking it offers
+  exactly one choice: close the relay, or dismiss the popup and keep running.
 
 ### The presentation layer, in one paragraph
 
 The image is a quad, and **you choose where it sits** - not the mod, and not
-`MODE_VR`. Flat plane is the default: a 58 degree screen 2.2 m away that can be
-grabbed, scaled, turned and pushed like the VS Code one, with a wireframe floor
-under the player as a fixed reference. **VR mode** - the menu window, a hotkey
+`MODE_VR`. Flat plane is the default: the built-in rig is two 1.6 x 0.9 m
+panels at 2.2 m, desktop below and VS Code/OpenCode above, 0.1 m apart. A
+`-screen-distance`/`-screen-fov` pair replaces that with a computed plane
+instead. In flat mode the plane can be grabbed, scaled, turned and pushed like
+the VS Code one, with a wireframe floor under the player as a fixed reference.
+**VR mode** - the menu window, a hotkey
 (`Ctrl+Alt+M`, falling back to `Ctrl+Alt+N`/`Ctrl+Shift+M`; the log names the one
 that registered), `FORCE_VDWXR_VR,1` on the input port, or **L + R grip with
 L + R thumbstick click** - turns it into a face-locked quad sized to the runtime's
@@ -128,11 +138,27 @@ follows the head's position, yaw and pitch with world up, because a mod that
 rolls its own camera from the same pose would otherwise be double-rolled. `MODE_VR`
 from the mod is logged and nothing more.
 
-The VS Code panel is a second quad, 1.5x supersampled, with its own placement.
+The editor panel (VS Code or OpenCode) is a second quad, 1.5x supersampled,
+with its own placement.
 Both rigs are stored **absolutely** in `VD2XrAPI05.layout` next to the exe, so a
 good layout survives a restart: leaving VR saves the VR panel and restores the
 flat rig, entering VR restores the VR panel. **Reset layout** and **Save layout
 as default** in the menu are enabled only when they would change something.
+
+**Stereo content (AER/SBS).** `MODE_3D` from the mod selects content only
+(`1` = SBS, `2` = AER, anything else = mono); flat-vs-immersive stays yours.
+Immersive SBS splits the captured game into per-eye half quads at full rate;
+immersive AER keeps a double-wide living texture - the new frame's eye is
+written, the other eye holds its last image - with the eye chosen by the sync
+pixel at `(5,5)` (blue = left, green = not stereo, so mono immersive
+fallback). **Force Monocular VR** (menu, persisted, with a left/right choice)
+shows the chosen eye to both eyes in immersive AER/SBS and chops the other
+half; flat mode still shows the full SBS/living image. **All of this requires
+the mod's own window as the capture** (`-game-window TITLE`): on a
+desktop/monitor capture stereo never engages and immersive silently stays
+mono - the coding panel staying visible in immersive is the tell. The relay
+reads the sync pixel; it does not draw one, project, reproject or
+lens-correct.
 
 Input, in the order that took the longest to get right:
 
@@ -157,8 +183,11 @@ Input, in the order that took the longest to get right:
   mode: opening it from immersive leaves immersive first.
 - **Grips are the only concurrent input**: a drag or a two-hand grab owns its
   hands and masks the other surfaces until it is released.
-- **Mouse simulation is flat-mode only.** In VR mode the panels still move, turn
-  and scale; only the menu takes clicks.
+- **Mouse simulation is flat-mode only** (mono immersive keeps laser/clicks on
+  the game plane). **In immersive mode the game plane is display-only**: it
+  cannot be grabbed, pushed, scaled or turned - its size/distance are the
+  menu's immersive sliders. Only the coding panel can be grabbed and rotated
+  while immersive, whatever the mod sends; the menu exists in flat mode only.
 - Menu clicks bypass the OS mouse (`ChildWindowFromPointEx`, `BM_CLICK`,
   `LB_ITEMFROMPOINT`), so focus and foreground cannot block them.
 
@@ -166,7 +195,9 @@ Manipulation: **grip** grabs a surface and moves it; **grip + thumbstick**
 pushes it away or pulls it closer; **both grips** move, scale and turn it from
 the line between the hands (5% scale dead zone, 0.5 degree rotation dead zone,
 and a depth split over 6 cm suppresses zoom so a forward/back hand pair is a yaw,
-not a zoom). A hand holding a grab owns that surface until it lets go.
+not a zoom). A hand holding a grab owns that surface until it lets go. None of
+this manipulation applies to the game plane in immersive mode (above); flat
+mode is unaffected.
 
 Capture is Windows Graphics Capture, not Desktop Duplication: Virtual Desktop is
 always capturing the desktop, and a second duplication on the same output fails.
@@ -233,6 +264,8 @@ PC, with no deploy to the headset.
 | `-flipX/-flipY/-flipZ` | a mirrored mod; find which axis, then fix the mod |
 | `-space STAGE` | a mod that expects a floor origin |
 | `-tracking-only` | the pre-presentation relay, no HMD image |
+| `-no-display` | data-only relay, no HMD image - explicit request only, never automatic (tray icon: tooltip "Running VD2XrAPI in non-display mode", right-click = close-or-dismiss) |
+| `-picker` | ask which window to capture at startup (a bare launch otherwise = whole desktop, no prompt) |
 | `-low-cpu` | sleep away `xrWaitFrame`'s busy wait: ~20% of a core instead of a full one on the tracking path |
 | `-game-window TITLE` | the mod's window as the presented image, instead of the desktop |
 | `-game-distance M` / `-game-scale S` | face-locked quad too close / too small; >1 scale overscans |
@@ -355,6 +388,27 @@ overlaps and missing controls without a session.
     priority order (menu, panel, desktop) will then route clicks to something
     that is physically behind the thing being pointed at. Priority has to mean
     "among surfaces that are actually visible".
+18. **Two mod instances flip-flop `MODE_3D`.** Two copies of the mod, each
+    sending 7278 at its own mode, make the relay log alternate
+    `MODE_3D=1`/`MODE_3D=0` (or 2) every packet, and presentation follows
+    whichever arrived last. If modes strobe, count processes first: exactly
+    one mod instance and one relay.
+19. **Desktop capture silently stays mono in immersive.** AER/SBS (and Force
+    Monocular VR) only engage when the main capture is the mod's own window
+    (`-game-window TITLE`); a desktop/monitor capture has no sync pixel to
+    read, so immersive falls back to mono and the coding panel stays visible.
+    That visible panel in "immersive" is the tell that stereo never engaged -
+    check the capture before blaming the mod's mode switch.
+20. **A mod that reads Unity Input instead of XrApi buttons will not respond
+    to buttons through the relay.** Some samples (SixDOFinator's gameplay
+    scripts) read keyboard/mouse (`Enter`/`Space`/mouse buttons) and parse
+    the XrApi booleans only for debug logging. On PC the only path into Unity
+    Input is the relay's laser clicks, which the sample maps to its
+    mouse-hand - so a fist squeeze can fire the "wrong" gun. Verify booleans
+    in the relay log (`last=`) or the mod's debug log instead of concluding
+    the wire is wrong; on device the WinlatorXR runtime does the
+    controller-to-mouse/keyboard translation, and the relay deliberately
+    does not synthesise it (see `PC_INPUT.md`).
 
 ---
 
