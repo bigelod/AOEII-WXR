@@ -7,7 +7,34 @@ Deploy: `build\deploy.ps1` (freshness guard + SHA-256 match). Desktop
 renderer for testing is Microsoft's (`d3d9_real_pc.dll` copied to
 `d3d9_real.dll`); DXVK 1.10.3 is the device pin (T2).
 
-## 1. The gating device run (DeepSeek's plan, still owed)
+## 0. Session decisions (owner, 2026-12-07)
+
+- **Relay first; device run deferred.** Development proceeds via the PC
+  relay; the QUICK headset run below becomes a later acceptance gate.
+  It has **not** been run post-C19 (repo logs end 2026-11-30).
+- **2D flash: unknown** ("not sure" it recurred). Instrumented lines
+  remain the arbiter when the device run eventually happens.
+- **Next build: table transform + menu** — slice A (transform in config +
+  renderer + pointer maths, identity defaults) landed 2026-12-07, build
+  sha256 `2AB2310C…`. Slice B next: both-sticks-chord in-game menu
+  (Reset/Save), then grip move/yaw/scale. Visual verification via relay.
+  Reusable relay code surveyed 2026-12-07 (WORKLOG): two-hand delta
+  maths with start-line scale gate + dead zones (extract **yaw only** —
+  owner spec forbids table tilt), armed-press click/drag + 700 ms
+  double-click synthesis, sticky-dominance pattern, layout
+  Save/Reset-only-when-changed pattern. No text renderer exists in
+  either repo — menu text (GDI→texture) is new work. Hand-flip-Z is
+  already applied by the relay; do not also apply it in the mod for
+  relay sessions. **Done 2026-12-07:** armed-press/drag/double-click
+  copied into `pointer.cpp` with the owner's ground-only drag rule
+  (sprite press = click-only; ground drag follows the plane until
+  release; borders clamped mid-drag; one hand clicks at a time — build
+  `A1E0B8D7…`, interactive verification via relay still owed.
+  Two-hand grips + menu next.
+- **Canvas: accept 1280×1024 ceiling for now.** Own-window 1400×1400
+  experiment parked.
+
+## 1. The gating device run (DeepSeek's plan, deferred by owner)
 
 One MOD ON run per title — the self-test's QUICK mode on a headset —
 to answer, in one session:
@@ -61,8 +88,23 @@ and Milestone 6 (the FutureGames gate) is met.
    recorded. Note the 180° hand-roll is visual-only (ray unaffected).
 6. **HUD panels** — sub-rectangle quads, free 6DOF, mod-side persistence,
    reset-to-defaults in-game only. Cheap in content; do after 3.
-7. **S2 blit census** — one logged hour of gameplay; gates billboards.
-   Expected: Route C dead → Routes A/B (game-state / sprite-draw hook).
+7. **S2 blit census — DONE at the D3D9 layer: WHOLE-FRAME** (2026-12-07
+   run: 1 quad draw/frame in all 147 windows, menu and match). Route C
+   dead at the presentation layer. Billboards now need Route A
+   (game-state scan) or Route B (sprite-draw hook). Route B first pass
+   done (WORKLOG 2026-12-07): `view::draw*` region 0x0041B100–0x0041B900
+   is the lead; IDA manual pass on its per-object call + arguments is
+   the immediate next step, with an automated Route A memory scanner
+   (CE-style narrowing on scripted unit movement) as the parallel track.
+   Raw-DD census (fallback wrapper) only if formal DD-level closure is
+   ever wanted. Gates billboards (Stage 11) either way.
+   **SWGB follows for free (later):** test copy at
+   `E:\tmp\Q3Mods\SWGB` (+ `Clone Campaigns` folder; real exes in
+   `Game\Battlegrounds.exe` / `Game\battlegrounds_x1.exe`) — same Genie
+   engine as AoE2 base+expansion, identical draw-string/xref patterns
+   verified 2026-12-07. Still gated on AoE2 Milestone 6; when it starts,
+   re-derive addresses by pattern (see WORKLOG), record the AoE2 commit
+   adapted from, per FutureGames README §5.
 
 ## 4. Owner decisions outstanding
 

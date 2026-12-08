@@ -266,7 +266,41 @@ bool XrInit() {
 
   Log("xr: listening on 127.0.0.1:%u dir=%s system=%d", (unsigned)kPosePort,
       g_dir, haveSystem ? 1 : 0);
+
+  // SendFirstFrame (Interstellar Marines' XRAPI.cs pattern): one outbound
+  // packet right now, at client init, to awaken WinlatorXR before the first
+  // Present. MODE_VR=0 here (menu state, as IM sends it); PresentFrame's
+  // per-frame XrSendModes takes over from the first frame. Without this the
+  // runtime sees no client until the first present, and a title whose
+  // presents stop early (menu) may never wake it at all.
+  XrSendModes(90.0f, 90.0f, false);
+  Log("xr: first frame sent to awaken WinlatorXR");
   return true;
+}
+
+DWORD WINAPI XrInitThread(LPVOID) {
+  XrInit();
+  return 0;
+}
+
+// Deferred init: run XrInit on its own thread instead of inline in the
+// Direct3DCreate9 export. Measured on device 2026-12-08: age2_x1 exits
+// cleanly at ~2.1 s - exactly when Dd7to9 first calls our export - with
+// no sdk log line, in every active configuration (bisect-proven: hooks
+// and skip threads exonerated, passive boots). XrInit's WSAStartup/socket
+// setup on the game's init thread is the remaining suspect (AoK survives
+// the same call). A detached thread off the export stack cannot stall
+// the game's device creation; poses simply start a moment later.
+void XrInitAsync() {
+  static volatile LONG started = 0;
+  if (InterlockedCompareExchange(&started, 1, 0) != 0) return;
+  HANDLE t = CreateThread(NULL, 0, XrInitThread, NULL, 0, NULL);
+  if (t) {
+    CloseHandle(t);
+  } else {
+    Log("xr: init thread failed err=%lu - initialising inline", GetLastError());
+    XrInit();
+  }
 }
 
 void XrSendModes(float fovXDeg, float fovYDeg, bool vr) {

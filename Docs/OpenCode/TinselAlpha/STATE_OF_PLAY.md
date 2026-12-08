@@ -35,9 +35,10 @@ age2_x1.exe → cnc-ddraw 7.1.0.0 (renderer=direct3d9, nonexclusive=true)
 
 Device, as measured 2026-11-30 **[measured, WORKLOG/C16–C18]**:
 
-- Container display is **1400×1400** (`system` file: `OCULUS EUREKA …
-  1400x1400 …`); the game runs **800×600 exclusive fullscreen**
-  (`windowed=0` in every device log, whatever `dxwrapper.ini` says).
+- Container display was **1400×1400**, changed by the owner 2026-12-08 to
+  **1280×1024** (exactly the game's maximum stock mode); the game runs
+  **800×600 exclusive fullscreen at the menu** (`windowed=0` in every
+  device log, whatever `dxwrapper.ini` says), matches up to 1280×1024.
 - The wrapper in the container is **Dd7to9 (DxWrapper 1.7)**, not the
   cnc-ddraw beside the exe; the `dxwrapper-1.7` folder was never copied
   to the headset — only `Release\Deployables` was **[owner]**.
@@ -71,7 +72,7 @@ Device, as measured 2026-11-30 **[measured, WORKLOG/C16–C18]**:
 | 7 | Laser pointer | **first cut built** (`src/input/pointer.cpp`, 381 lines) | click semantics partially implemented — see §4 |
 | 8 | Floating HUD | not built; specified (free 6DOF panels, grip-at-edge grab, mod-side persistence) | **[owner]** via DECISIONS/WORKLOG |
 | 9 | Input mapping | partially: stick-click `.`/`H`, grip=right-click; radials **not built** | **[code]** |
-| S2 | Blit census | not started | gates billboards |
+| S2 | Blit census | **done at the D3D9 layer: WHOLE-FRAME verdict** | automated run 2026-12-07 (147 windows, menu+match): exactly 1 quad draw/frame in every window, 0 sprite-rect updates. Route C dead at presentation layer → Routes A/B. Raw-DD census (fallback wrapper) only if formal DD-level closure is ever wanted |
 | 10 | Depth/comfort/settings | not started (table config file exists — a down-payment) | **[code]** `aoe2wxr_table.txt` |
 | 11 | Billboards | gated on S2 | — |
 
@@ -101,10 +102,20 @@ snapshot — canonical build external, T8):
   1.6×1.2 m table, eye height **1.50 m** (owner's shipped default, in
   code), `aoe2wxr_table.txt` re-read on timestamp change; explicit
   viewport/scissor save-restore; `D3DSBT_ALL` state block is **opt-in**
-  (`aoe2wxr_stateblock.txt`) after C14 (`bool = -1`).
+  (`aoe2wxr_stateblock.txt`) after C14 (`bool = -1`). Since 2026-12-07
+  the table also has a transform in that file — `table_x/z/yaw/scale`
+  (identity defaults; shared `TableToLocal/ToWorld` helpers used by both
+  composite and pointer; maths-harness verified, visual check via relay
+  still owed). In-game menu/grip gestures are the next slice.
 - `input/` — `pointer.cpp` (ray→table→pixel, single owner = pressing
   hand, yellow crosshair, 8 px edge margin, stick-click `.` tap / `H`
-  hold), `msg_hook.cpp` (`PeekMessageA`/`GetMessageA` instrumentation,
+  hold; since 2026-12-07 also relay-copied press logic: armed press with
+  1.5 cm click/drag dead-zone, click commits at press pixel, 700 ms
+  double-click reuse within 32 px, real InputAPI/posted press+release.
+  **Drag is ground-only** (owner): sprite presses click-only, ground
+  drags follow the table plane until release, borders clamped even
+  mid-drag. Surface enum seam exists; billboards do not, so every hit
+  is ground today), `msg_hook.cpp` (`PeekMessageA`/`GetMessageA` instrumentation,
   `KeyTap` posted messages + `GetKeyboardState` pulse `KeyPulse`,
   exported), `intro_skip.cpp` (posted `VK_RETURN` + click to the
   `AVIWnd32` movie window, own thread, never from `Present`),

@@ -8,7 +8,9 @@
 // Ownership (the owner's rule, 2026-11-29): exactly one controller is the
 // pointer at a time, and it is "whichever one is pressing the trigger or grip".
 // A held button keeps ownership, so a drag cannot be stolen mid-gesture - the
-// same rule Stage 7 requires and for the same reason.
+// same rule Stage 7 requires and for the same reason. Strengthened
+// 2026-12-07: only one hand can click at a time - while a press is held
+// (armed or mid-drag) the other hand cannot start a click or a drag at all.
 //
 // Coordinates: the ray is built in the SAME space as the table (metres, Y up,
 // +Z away from the player, left-handed), so there is one conversion and no
@@ -19,8 +21,26 @@
 
 namespace wxr {
 
+// What the ray is pointing at. The owner's rules (2026-12-07): click-and-
+// drag is possible only when pointing at the GROUND (the table); a press on
+// a sprite - trees, rocks, berries, animals, buildings, military,
+// villagers - is a click only, never a drag. A drag begun on the ground
+// continues along the ground (ray ∩ table plane) for as long as the button
+// is held, until released - sprites crossed on the way do not interrupt it.
+// The mouse is stopped at the borders even during a drag (the edge margin),
+// so a drag to the table's edge cannot scroll the screen. Today every hit
+// is ground (there are no billboards yet); Stage 11's billboard hit test
+// sets kSurfaceSprite where its nearest-hit-wins picking stops at a sprite
+// instead of the table, while the ground projection is tracked separately.
+enum PointerSurface {
+  kSurfaceNone = 0,
+  kSurfaceGround = 1,  // the tabletop
+  kSurfaceSprite = 2,  // a standing object (Stage 11; not produced yet)
+};
+
 struct PointerHit {
-  bool valid;       // the ray met the table
+  bool valid;       // the ray met a surface
+  int surface;      // PointerSurface
   int hand;         // 0 left, 1 right, -1 none
   float world[3];   // hit point, metres, our table space
   float u, v;       // table UV, 0..1 (v=0 at the FAR edge)

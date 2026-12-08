@@ -21,7 +21,14 @@ extern "C" int AeGameIdle();
 namespace wxr {
 namespace {
 
-PointerHit g_hit = {false, -1, {0, 0, 0}, 0.0f, 0.0f, 0, 0};
+PointerHit g_hit = {false, kSurfaceNone, -1, {0, 0, 0}, 0.0f, 0.0f, 0, 0};
+int g_lastSurface = kSurfaceGround;  // surface of the last real hit
+// The ray's GROUND projection (ray ∩ table plane), updated only while that
+// point is inside the table. Kept separate from g_hit (the surface hit) so
+// a drag can follow the ground even when the ray crosses a sprite: today
+// g_hit IS the ground hit, but Stage 11 billboards will split the two.
+bool g_groundValid = false;
+int g_groundPx = 0, g_groundPy = 0;
 
 // Last pixel the ray actually struck. At a menu the player often looks level,
 // the ray sails over the table and g_hit.px/py stay 0 - a click would then be
@@ -136,49 +143,76 @@ void SendKey(int x11) {
   Log("inputapi: key %d %s", x11, ok ? "sent" : "FAILED");
 }
 
-// Menus ignore InputAPI button injection: measured 2026-11-30, 46 clicks sent
-// at the title screen and ZERO button messages reached the game's pump, while
-// the same injection commands units in a match. What the title screen does
-// answer is a posted message - it is how our intro skip works there.
+// Defined below: drive the game cursor to a game pixel.
+void DriveGameCursor(int px, int py);
+
+// ------------------------------------------------------------ press states
 //
-// The game's own client area is the coordinate space, which is exactly what
-// g_hit.px/py already are (pointer maps to the frame texture, 800x600, and in
-// fullscreen client == that space).
-void PostClickAt(int px, int py, bool right) {
-  const HWND w = CursorHookGameWindow();
-  if (!w) {
-    Log("pointer: no game window - click dropped");
-    return;
-  }
-  const LPARAM at = MAKELPARAM(px, py);
-  PostMessageA(w, WM_MOUSEMOVE, 0, at);
-  PostMessageA(w, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN,
-               right ? MK_RBUTTON : MK_LBUTTON, at);
-  // A frame or two between down and up: the menu samples state per frame, and
-  // a pair that arrives inside one frame can read as no click at all.
-  Sleep(30);
-  PostMessageA(w, right ? WM_RBUTTONUP : WM_LBUTTONUP, 0, at);
-  Log("pointer: %s click POSTED to the game window at (%d,%d)",
-      right ? "RIGHT" : "LEFT", px, py);
+// Copied patterns from VD2XrAPI05 (the PC relay, surveyed 2026-12-07), adapted
+// to this game's channels:
+//
+//  - ARMED press: a press is armed until the pressing hand travels 1.5 cm;
+//    below that it commits on release as a click AT THE PRESS PIXEL, so hand
+//    jitter cannot move the click. Past that it becomes a drag.
+//  - DRAG IS GROUND-ONLY (owner, 2026-12-07): a press on a sprite (Stage 11
+//    billboards: trees, rocks, units, buildings...) is click-only, however
+//    far the hand moves. A press on the ground that travels past the
+//    dead-zone becomes a drag, and the drag then CONTINUES ALONG THE GROUND
+//    for as long as the button is held - following the ray's intersection
+//    with the table plane even if that ray crosses a sprite on the way -
+//    until release. (Clarified by the owner mid-implementation, same day.)
+//  - DOUBLE-CLICK: a second press from the same hand within 700 ms and
+//    within 32 px of the last click reuses the last click pixel (the relay
+//    reuses unconditionally; 32 px is our deviation, so a fast deliberate
+//    re-aim at a different target is not hijacked into a double-click on
+//    the old one). The game itself still detects the double-click by timing.
+//
+// Channels, chosen at press time and held for the press's life: menu (game
+// not presenting) -> posted WM_LBUTTON/RBUTTON down/up, because menus ignore
+// InputAPI injection (measured 2026-11-30, C20); match -> InputAPI M,...,
+// buttons latched by the runtime until an all-false message, composed here
+// from both buttons' states so one release cannot clear the other button.
+// Position is always warped BEFORE the button goes down (Stage 7 rule c).
+//
+// The previous code sent only the InputAPI down-latch on the press edge and
+// never sent a release; a "click" worked because the game sampled the easing
+// button state, but a real drag/release cycle was impossible to express.
+
+constexpr float kDragTravelMetres = 0.015f;  // relay: kClickDragMetres
+constexpr DWORD kDoubleClickWindowMs = 700;  // relay: kDoubleClickWindowMs
+constexpr int kDoubleClickSlopPx = 32;
+
+struct PressState {
+  bool held = false;
+  bool dragging = false;
+  bool refused = false;  // press attempted while the other button was held:
+                         // latched off until this button is physically released
+  bool posted = false;  // channel chosen at press: true = posted, false = InputAPI
+  int hand = -1;
+  int surface = kSurfaceGround;
+  int px = 0, py = 0;  // press pixel, clamped
+  float handPos[3] = {0, 0, 0};  // pressing hand position (XrApi metres)
+  DWORD downMs = 0;
+};
+
+PressState g_press[2];  // [0] trigger (left), [1] grip (right)
+DWORD g_lastClickMs = 0;
+int g_lastClickHand = -1;
+int g_lastClickPx = 0, g_lastClickPy = 0;
+bool g_haveLastClick = false;
+
+int EffectiveSurface() { return g_hit.valid ? g_hit.surface : g_lastSurface; }
+
+// The pixel a new press would land on: current hit, else last real hit.
+bool PressPixel(int& px, int& py) {
+  px = g_hit.valid ? g_hit.px : g_lastPx;
+  py = g_hit.valid ? g_hit.py : g_lastPy;
+  if (px < 0 || py < 0) return false;
+  if (g_w && g_h) ClampToFrame(px, py);  // never on the border: no edge scroll
+  return true;
 }
 
-void SendClick(bool right) {
-  // Where to click: the live hit if there is one, else the last real one.
-  int px = g_hit.valid ? g_hit.px : g_lastPx;
-  int py = g_hit.valid ? g_hit.py : g_lastPy;
-  if (px < 0 || py < 0) {
-    Log("pointer: click with no hit and no history - dropped");
-    return;
-  }
-  if (g_w && g_h) ClampToFrame(px, py);  // never on the border: no edge scroll
-
-  // Menu (game not presenting): post the message. Match (presenting): InputAPI,
-  // which is proven there.
-  if (AeGameIdle()) {
-    PostClickAt(px, py, right);
-    return;
-  }
-
+SOCKET InputApiSocket() {
   static SOCKET sock = INVALID_SOCKET;
   static bool wsa = false;
   if (!wsa) {
@@ -187,21 +221,197 @@ void SendClick(bool right) {
     WSAStartup(MAKEWORD(2, 2), &d);
     sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   }
+  return sock;
+}
+
+// One composed InputAPI message from both buttons' live states. Called after
+// every change of an InputAPI-channel button; the all-false form is the
+// release the runtime expects (buttons latch until it arrives).
+void SendButtonsInputApi() {
+  const SOCKET sock = InputApiSocket();
   if (sock == INVALID_SOCKET) return;
-
-  const char* msg = right ? "M,false,true,false,false,false"
-                          : "M,true,false,false,false,false";
-
+  const bool l = g_press[0].held && !g_press[0].posted;
+  const bool r = g_press[1].held && !g_press[1].posted;
+  char msg[64];
+  _snprintf_s(msg, sizeof(msg), _TRUNCATE, "M,%s,%s,false,false,false",
+              l ? "true" : "false", r ? "true" : "false");
   sockaddr_in to;
   ZeroMemory(&to, sizeof(to));
   to.sin_family = AF_INET;
   to.sin_port = htons(7728);
   to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
   const bool ok = sendto(sock, msg, (int)strlen(msg), 0, (sockaddr*)&to,
                          sizeof(to)) != SOCKET_ERROR;
-  Log("inputapi: %s click %s", right ? "RIGHT" : "LEFT",
+  Log("inputapi: buttons L=%d R=%d %s", l ? 1 : 0, r ? 1 : 0,
       ok ? "sent" : "FAILED");
+}
+
+// Posted-message button edge, for menus (see the channel note above). The
+// game's client area is the coordinate space, which is exactly what the
+// press pixels already are (800x600 at the menu; fullscreen client matches).
+void PostButtonAt(bool right, bool down, int px, int py) {
+  const HWND w = CursorHookGameWindow();
+  if (!w) {
+    Log("pointer: no game window - button %s dropped", down ? "down" : "up");
+    return;
+  }
+  const LPARAM at = MAKELPARAM(px, py);
+  PostMessageA(w, WM_MOUSEMOVE, 0, at);
+  if (down) {
+    PostMessageA(w, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN,
+                 right ? MK_RBUTTON : MK_LBUTTON, at);
+  } else {
+    PostMessageA(w, right ? WM_RBUTTONUP : WM_LBUTTONUP, 0, at);
+  }
+  Log("pointer: %s %s POSTED at (%d,%d)", right ? "RIGHT" : "LEFT",
+      down ? "down" : "up", px, py);
+}
+
+void ButtonDownSend(int which) {
+  PressState& b = g_press[which];
+  if (b.posted) {
+    PostButtonAt(which == 1, true, b.px, b.py);
+  } else {
+    SendButtonsInputApi();  // b.held is already true: message carries it
+  }
+}
+
+void ButtonUpSend(int which, int ux, int uy) {
+  PressState& b = g_press[which];
+  if (b.posted) {
+    // A posted pair inside one frame can read as no click at the menu's
+    // per-frame sampling; hold the down state for at least 30 ms (the old
+    // PostClickAt slept a flat 30 ms between down and up).
+    const DWORD heldMs = GetTickCount() - b.downMs;
+    if (heldMs < 30) Sleep(30 - heldMs);
+    PostButtonAt(which == 1, false, ux, uy);
+  } else {
+    SendButtonsInputApi();  // b.held is already false: message is the release
+  }
+}
+
+const char* SurfaceName(int s) {
+  return s == kSurfaceSprite ? "SPRITE" : (s == kSurfaceGround ? "GROUND" : "NONE");
+}
+
+// One button's press machine for this frame. `now` is pressed-level from the
+// packet; `hand` is the owning hand (computed by PointerUpdate).
+void UpdatePress(int which, bool now, const XrState& st, int hand) {
+  PressState& b = g_press[which];
+  const bool right = (which == 1);
+  const DWORD tick = GetTickCount();
+
+  if (now && !b.held && b.refused) return;  // latched refusal (see below)
+
+  if (!now) b.refused = false;  // physical release re-arms this button
+
+  if (now && !b.held) {
+    // ONE HAND CLICKS AT A TIME (owner, 2026-12-07): while any press is held
+    // - armed or mid-drag - no other press may start, from either hand or
+    // either button. The attempt latches refused until this button is
+    // physically released, so letting go of the first button cannot turn a
+    // still-held second trigger into a surprise click a frame later.
+    if (g_press[0].held || g_press[1].held) {
+      b.refused = true;
+      Log("pointer: %s press ignored - %s button already held (one click at a time)",
+          right ? "RIGHT" : "LEFT", which == 0 ? "the other" : "the other");
+      return;
+    }
+    int px = 0, py = 0;
+    if (!PressPixel(px, py)) {
+      Log("pointer: %s press with no hit and no history - dropped",
+          right ? "RIGHT" : "LEFT");
+      return;
+    }
+    b.hand = hand;
+    b.surface = EffectiveSurface();
+    bool dbl = false;
+    if (g_haveLastClick && hand == g_lastClickHand &&
+        tick - g_lastClickMs <= kDoubleClickWindowMs &&
+        abs(px - g_lastClickPx) <= kDoubleClickSlopPx &&
+        abs(py - g_lastClickPy) <= kDoubleClickSlopPx) {
+      px = g_lastClickPx;
+      py = g_lastClickPy;
+      dbl = true;
+    }
+    DriveGameCursor(px, py);  // position BEFORE button (Stage 7 rule c)
+    b.px = px;
+    b.py = py;
+    const XrPose& hp = (hand == 0) ? st.left : st.right;
+    b.handPos[0] = hp.p[0];
+    b.handPos[1] = hp.p[1];
+    b.handPos[2] = hp.p[2];
+    b.posted = (AeGameIdle() != 0);
+    b.held = true;
+    b.dragging = false;
+    b.downMs = tick;
+    ButtonDownSend(which);
+    Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s",
+        right ? "RIGHT" : "LEFT", SurfaceName(b.surface), px, py,
+        b.posted ? "POSTED" : "INPUTAPI", dbl ? " (double-click window)" : "");
+    return;
+  }
+
+  if (now && b.held) {
+    if (!b.dragging) {
+      const XrPose& hp = (b.hand == 0) ? st.left : st.right;
+      const float dx = hp.p[0] - b.handPos[0];
+      const float dy = hp.p[1] - b.handPos[1];
+      const float dz = hp.p[2] - b.handPos[2];
+      const float travel = sqrtf(dx * dx + dy * dy + dz * dz);
+      // GROUND-ONLY DRAG START: the press must have been on the ground. A
+      // sprite press can never become a drag. Once dragging, the drag
+      // follows the ground projection until release (see the warp choice
+      // at the end of PointerUpdate) - the current surface does not gate it.
+      if (travel > kDragTravelMetres && b.surface == kSurfaceGround) {
+        b.dragging = true;
+        Log("pointer: %s drag started (hand travelled %.1f cm on GROUND)",
+            right ? "RIGHT" : "LEFT", travel * 100.0f);
+      }
+    }
+    return;
+  }
+
+  if (!now && b.held) {
+    int ux = b.px, uy = b.py;
+    // A drag releases at the current GROUND point (updated every frame in
+    // PointerUpdate, g_groundPx/Py), wherever the ray is pointing now.
+    if (b.dragging && g_groundValid) {
+      ux = g_groundPx;
+      uy = g_groundPy;
+      if (g_w && g_h) ClampToFrame(ux, uy);
+    }
+    DriveGameCursor(ux, uy);  // release where the game should see it
+    const bool wasDragging = b.dragging;
+    b.held = false;
+    ButtonUpSend(which, ux, uy);
+    b.dragging = false;
+    if (!wasDragging) {
+      g_lastClickMs = tick;
+      g_lastClickHand = b.hand;
+      g_lastClickPx = b.px;
+      g_lastClickPy = b.py;
+      g_haveLastClick = true;
+      Log("pointer: %s click released at press pixel (%d,%d) surface=%s",
+          right ? "RIGHT" : "LEFT", b.px, b.py, SurfaceName(b.surface));
+    } else {
+      Log("pointer: %s drag released at (%d,%d)", right ? "RIGHT" : "LEFT",
+          ux, uy);
+    }
+  }
+}
+
+// Release anything still held (pose stream lost). A stuck latched button
+// would drag the game's selection forever; releasing is always safe.
+void ReleaseAllPresses(const char* why) {
+  for (int i = 0; i < 2; ++i) {
+    PressState& b = g_press[i];
+    if (!b.held) continue;
+    Log("pointer: releasing held %s button (%s)", i ? "RIGHT" : "LEFT", why);
+    b.held = false;
+    ButtonUpSend(i, b.px, b.py);
+    b.dragging = false;
+  }
 }
 
 // Drive the game cursor to our point.
@@ -290,7 +500,10 @@ void PointerUpdate() {
   MaintainCursorClip();
 
   const XrState& st = XrGetState();
-  if (!st.valid) return;
+  if (!st.valid) {
+    ReleaseAllPresses("pose stream lost");
+    return;
+  }
 
   // One owner at a time: a held trigger or grip holds it. Right wins if both
   // are down, which is arbitrary but stable - and a stable owner is worth more
@@ -303,31 +516,26 @@ void PointerUpdate() {
   else if (lDown)
     active = 0;
 
-  // Trigger, first pass: click wherever the pointer currently is. Position is
-  // warped above, so the pair is "warps, then clicks" - the runtime injects at
-  // the current pointer, not at any position we send.
-  //
-  // The owner's full mapping (right click with a unit selected, left click on
-  // UI or with nothing selected) needs game state we do not read yet, so this
-  // deliberately does the simple, provable thing first.
-  static bool prevTrigger = false;
-  const bool trigger = Pressed(st, 18) || Pressed(st, 7);  // R or L trigger
-  if (trigger && !prevTrigger) {
-    DriveGameCursor(g_hit.px, g_hit.py);  // position first, then click
-    SendClick(false);                     // left click
+  // While a press is held, its hand owns the pointer outright: the other
+  // hand cannot steal the ray mid-press (its presses are refused in
+  // UpdatePress), and the drag keeps following the OWNING hand's ray
+  // intersection with the ground until release.
+  for (int i = 0; i < 2; ++i) {
+    if (g_press[i].held) {
+      active = g_press[i].hand;
+      break;
+    }
   }
-  prevTrigger = trigger;
 
-  // Grip, first pass: right click. The table-move and radial gestures will
-  // claim grip later, which is why this is deliberately its own edge rather
-  // than being folded into the trigger's.
-  static bool prevGrip = false;
-  const bool grip = Pressed(st, 12) || Pressed(st, 0);  // R or L grip
-  if (grip && !prevGrip) {
-    DriveGameCursor(g_hit.px, g_hit.py);
-    SendClick(true);                      // right click
-  }
-  prevGrip = grip;
+  // Trigger (left) and grip (right) through the press machines above:
+  // armed press -> click at the press pixel, or drag if the hand travels
+  // far enough ON THE GROUND; sprite presses click only. Mapping is still
+  // the simple first pass (trigger=left, grip=right) - the owner's
+  // selection-dependent mapping needs game state we do not read yet.
+  // The table-move/radial gestures will claim grip later (slice B);
+  // until then grip's press machine is right-click with drag, like trigger.
+  UpdatePress(0, Pressed(st, 18) || Pressed(st, 7), st, active);
+  UpdatePress(1, Pressed(st, 12) || Pressed(st, 0), st, active);
 
   // Right stick click -> idle villager (tap) or Town Center (hold).
   //
@@ -391,17 +599,25 @@ void PointerUpdate() {
   const float hx = origin[0] + dir[0] * dist;
   const float hz = origin[2] + dir[2] * dist;
 
-  const float halfW = t.tableW * 0.5f;
-  const float z0 = t.tableNear;
-  const float z1 = t.tableNear + t.tableD;
+  // Through the table transform (table.h): the plane is still y=tableY
+  // (yaw only, never tilt), so the intersection above is unchanged; only
+  // the bounds test and UVs happen in table-local space - the frame the
+  // composite draws the quad in. One conversion, shared with the renderer,
+  // so the crosshair cannot drift from the surface it points at.
+  const float halfW = TableHalfW(t);
+  const float halfD = TableHalfD(t);
+  float lx = 0.0f, lz = 0.0f;
+  TableToLocal(t, hx, hz, lx, lz);
 
   // Off the table: keep the last good point rather than snapping to an edge.
-  if (hx < -halfW || hx > halfW || hz < z0 || hz > z1) return;
+  if (lx < -halfW || lx > halfW || lz < -halfD || lz > halfD) return;
 
-  const float u = (hx + halfW) / t.tableW;
-  const float v = 1.0f - (hz - z0) / t.tableD;  // v=0 is the far edge
+  const float u = (lx + halfW) / (2.0f * halfW);
+  const float v = 0.5f - lz / (2.0f * halfD);  // v=0 is the far edge
 
   g_hit.valid = true;
+  g_hit.surface = kSurfaceGround;  // no billboards yet: the only hit is ground
+  g_lastSurface = kSurfaceGround;
   g_hit.hand = active;
   g_hit.world[0] = hx;
   g_hit.world[1] = t.tableY;
@@ -413,6 +629,16 @@ void PointerUpdate() {
     g_hit.px = (int)(u * (float)g_w);
     g_hit.py = (int)(v * (float)g_h);
     ClampToFrame(g_hit.px, g_hit.py);
+    // The ground projection: today identical to the hit above. Stage 11
+    // will set g_hit from the billboard while this keeps following the
+    // table plane underneath it - which is what drags track. It inherits
+    // the ClampToFrame above: a drag is held inside the edge margin just
+    // like a click (owner, 2026-12-07), so dragging to the table's edge
+    // can never reach the game's edge-scroll zone; MaintainCursorClip
+    // binds every other mover of the OS cursor the same way.
+    g_groundValid = true;
+    g_groundPx = g_hit.px;
+    g_groundPy = g_hit.py;
     g_lastPx = g_hit.px;  // remembered for clicks fired when the ray misses
     g_lastPy = g_hit.py;
     // Rate-limited at verbose: a sweep of the controller should trace a path
@@ -426,7 +652,34 @@ void PointerUpdate() {
             g_hit.px, g_hit.py, g_hit.world[0], g_hit.world[1], g_hit.world[2]);
       }
     }
-    DriveGameCursor(g_hit.px, g_hit.py);
+
+    // Where the OS cursor goes this frame:
+    //  - a button held and DRAGGING: the ground point, for as long as the
+    //    button is held (owner, 2026-12-07) - sprites crossed on the way do
+    //    not interrupt it, because this follows the table plane, not the
+    //    surface hit;
+    //  - a button held and still ARMED (click-or-drag not yet decided, or a
+    //    sprite press that can never drag): frozen at the press pixel, so
+    //    jitter cannot move the click;
+    //  - just after a click, inside the double-click window: frozen at the
+    //    click pixel, for the same reason;
+    //  - otherwise: the live hit, as before.
+    int wx2 = g_hit.px, wy2 = g_hit.py;
+    const PressState* heldState = NULL;
+    if (g_press[0].dragging || g_press[1].dragging) {
+      heldState = &g_press[g_press[0].dragging ? 0 : 1];
+      wx2 = g_groundPx;
+      wy2 = g_groundPy;
+    } else if (g_press[0].held || g_press[1].held) {
+      heldState = &g_press[g_press[0].held ? 0 : 1];
+      wx2 = heldState->px;
+      wy2 = heldState->py;
+    } else if (g_haveLastClick &&
+               GetTickCount() - g_lastClickMs < kDoubleClickWindowMs) {
+      wx2 = g_lastClickPx;
+      wy2 = g_lastClickPy;
+    }
+    DriveGameCursor(wx2, wy2);
   }
 }
 

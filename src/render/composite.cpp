@@ -700,17 +700,22 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
 
-    // The table in the XZ plane. The image's top (v=0) is at the FAR edge, so
+    // The table in the XZ plane, through its transform (centre offset, yaw,
+    // scale - table.h). The image's top (v=0) is at the FAR local edge, so
     // the map reads the right way up from the near side - the way a player
-    // leaning over a war table expects it.
-    const float hx = t.tableW * 0.5f;
-    const float z0 = t.tableNear;
-    const float z1 = t.tableNear + t.tableD;
+    // leaning over a war table expects it. Local near edge is lz=-hd.
+    const float hx = TableHalfW(t);
+    const float hd = TableHalfD(t);
+    float qw[4][2];
+    TableToWorld(t, -hx, -hd, qw[0][0], qw[0][1]);  // near-left
+    TableToWorld(t, hx, -hd, qw[1][0], qw[1][1]);   // near-right
+    TableToWorld(t, -hx, hd, qw[2][0], qw[2][1]);   // far-left
+    TableToWorld(t, hx, hd, qw[3][0], qw[3][1]);    // far-right
     const Vtx3 quad[4] = {
-        {-hx, t.tableY, z0, 0.0f, 1.0f},
-        {hx, t.tableY, z0, 1.0f, 1.0f},
-        {-hx, t.tableY, z1, 0.0f, 0.0f},
-        {hx, t.tableY, z1, 1.0f, 0.0f},
+        {qw[0][0], t.tableY, qw[0][1], 0.0f, 1.0f},
+        {qw[1][0], t.tableY, qw[1][1], 1.0f, 1.0f},
+        {qw[2][0], t.tableY, qw[2][1], 0.0f, 0.0f},
+        {qw[3][0], t.tableY, qw[3][1], 1.0f, 0.0f},
     };
     dev->SetFVF(kFvf3);
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vtx3));
@@ -722,12 +727,19 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     if (ph.valid) {
       const float s = 0.022f;
       const DWORD colour = D3DCOLOR_XRGB(255, 224, 0);
-      const VtxC cross[4] = {
-          {ph.world[0] - s, t.tableY, ph.world[2] - s, colour},
-          {ph.world[0] + s, t.tableY, ph.world[2] - s, colour},
-          {ph.world[0] - s, t.tableY, ph.world[2] + s, colour},
-          {ph.world[0] + s, t.tableY, ph.world[2] + s, colour},
-      };
+      // The crosshair rotates WITH the table (same forward rotation as
+      // TableToWorld, about the hit point): an axis-aligned square on a
+      // yawed table reads as a diamond against the map's edges.
+      const float ya = t.tableYaw * 0.0174532925f;
+      const float yc = cosf(ya), ys = sinf(ya);
+      const float lo[4][2] = {{-s, -s}, {s, -s}, {-s, s}, {s, s}};
+      VtxC cross[4];
+      for (int i = 0; i < 4; ++i) {
+        cross[i].x = ph.world[0] + lo[i][0] * yc + lo[i][1] * ys;
+        cross[i].y = t.tableY;
+        cross[i].z = ph.world[2] - lo[i][0] * ys + lo[i][1] * yc;
+        cross[i].color = colour;
+      }
       dev->SetTexture(0, NULL);
       dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
       dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
@@ -758,10 +770,14 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     static bool logged = false;
     if (!logged) {
       logged = true;
+      float ctr[3];
+      TableCentre(t, ctr);
       Log("composite: table up - eye=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) "
-          "table=%.2fx%.2f y=%.2f z=%.2f..%.2f fovY=%.0f",
-          eye[0], eye[1], eye[2], zx, zy, zz, t.tableW, t.tableD, t.tableY, z0, z1,
-          t.fovY);
+          "table=%.2fx%.2f centre=(%.2f,%.2f,%.2f) yaw=%.1f scale=%.2f "
+          "fovY=%.0f",
+          eye[0], eye[1], eye[2], zx, zy, zz, t.tableW * t.tableScale,
+          t.tableD * t.tableScale, ctr[0], ctr[1], ctr[2], t.tableYaw,
+          t.tableScale, t.fovY);
     }
 
   }

@@ -43,6 +43,7 @@ inline int ClearStaleTestMarkers(const char* dir, char* names, size_t cap) {
       "aoe2wxr_redtest.txt",     // sync pixel probe
       "aoe2wxr_noskip.txt",      // no intro skip: the menus never arrive
       "aoe2wxr_stateblock.txt",  // per-frame state save/restore
+      "aoe2wxr_census.txt",      // S2 census hooks (marker-gated at startup)
   };
   if (names && cap) names[0] = 0;
   int removed = 0;

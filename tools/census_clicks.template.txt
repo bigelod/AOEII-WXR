@@ -1,0 +1,11 @@
+# Census auto-skirmish template (800x600 menu client coords).
+# Copied to aoe2wxr_clicks.txt by census_run.ps1 -AutoSkirmish.
+# Coordinates recorded 2026-12-01 in DECISIONS.md (intent unconfirmed by
+# owner - they are the clicks observed to reach a match, in order).
+# click_script.cpp sleeps 7 s internally before the first line.
+441 349 2000
+570 357 2000
+365 87 2500
+537 171 4000
+79 564 3000
+wait 60000

@@ -43,6 +43,18 @@ const int kIDirect3D9_CreateDevice = 16;
 const int kIDirect3DDevice9_Reset = 16;
 const int kIDirect3DDevice9_Present = 17;
 const int kIDirect3DDevice9_StretchRect = 34;  // measured against d3d9.h order
+// Census slots (Spike S2, D3D9-level): counted from d3d9.h declaration order
+// (Win10 SDK 10.0.26100, IDirect3DDevice9), anchored on the proven indices
+// above - Reset=16, Present=17, StretchRect=34 all line up with the count.
+const int kIDirect3DDevice9_UpdateSurface = 30;
+const int kIDirect3DDevice9_UpdateTexture = 31;
+const int kIDirect3DDevice9_BeginScene = 41;
+const int kIDirect3DDevice9_EndScene = 42;
+const int kIDirect3DDevice9_SetTexture = 65;
+const int kIDirect3DDevice9_DrawPrimitive = 81;
+const int kIDirect3DDevice9_DrawIndexedPrimitive = 82;
+const int kIDirect3DDevice9_DrawPrimitiveUP = 83;
+const int kIDirect3DDevice9_DrawIndexedPrimitiveUP = 84;
 const int kIDirect3DSwapChain9_Present = 3;   // QI, AddRef, Release, Present
 const int kIDirect3DDevice9Ex_ResetEx = 132;  // after the D3D9 method set
 
@@ -68,6 +80,46 @@ PFN_CreateDevice g_realCreateDevice = NULL;
 PFN_Present g_realPresent = NULL;
 PFN_Reset g_realReset = NULL;
 PFN_StretchRect g_realStretch = NULL;
+
+// --- census (Spike S2 at the D3D9 layer; see the hooks near Hooked_StretchRect)
+typedef HRESULT(STDMETHODCALLTYPE* PFN_UpdateSurface)(IDirect3DDevice9*,
+                                                     IDirect3DSurface9*,
+                                                     const RECT*,
+                                                     IDirect3DSurface9*,
+                                                     const POINT*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_UpdateTexture)(IDirect3DDevice9*,
+                                                     IDirect3DBaseTexture9*,
+                                                     IDirect3DBaseTexture9*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_BeginScene)(IDirect3DDevice9*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_SetTexture)(IDirect3DDevice9*, DWORD,
+                                                   IDirect3DBaseTexture9*);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawPrimitive)(IDirect3DDevice9*,
+                                                     D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawIndexedPrimitive)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawPrimitiveUP)(IDirect3DDevice9*,
+                                                       D3DPRIMITIVETYPE, UINT,
+                                                       const void*, UINT);
+typedef HRESULT(STDMETHODCALLTYPE* PFN_DrawIndexedPrimitiveUP)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*,
+    D3DFORMAT, const void*, UINT);
+
+PFN_UpdateSurface g_realUpdateSurface = NULL;
+PFN_UpdateTexture g_realUpdateTexture = NULL;
+PFN_BeginScene g_realBeginScene = NULL;
+PFN_BeginScene g_realEndScene = NULL;
+PFN_SetTexture g_realSetTexture = NULL;
+PFN_DrawPrimitive g_realDrawPrimitive = NULL;
+PFN_DrawIndexedPrimitive g_realDrawIndexedPrimitive = NULL;
+PFN_DrawPrimitiveUP g_realDrawPrimitiveUP = NULL;
+PFN_DrawIndexedPrimitiveUP g_realDrawIndexedPrimitiveUP = NULL;
+
+struct CensusCounts {
+  long draws, drawsIdx, drawsUP, drawsIdxUP, prims;
+  long updSurf, updWhole, updSpriteRect, updMedRect, updLargeRect;
+  long updTex, stretch, setTex, beginScene, endScene;
+};
+CensusCounts g_censusCounts = {};
 typedef HRESULT(STDMETHODCALLTYPE* PFN_SwapPresent)(IDirect3DSwapChain9*,
                                                     const RECT*, const RECT*,
                                                     HWND, const RGNDATA*,
@@ -117,6 +169,10 @@ void HookSwapChain(IDirect3DSwapChain9* chain) {
 volatile LONG g_wrapperScales = -1;  // -1 unknown, 0 1:1, 1 stretched
 long g_stretchLogged = 0;
 bool g_inOurStretch = false;
+
+bool g_census = false;      // aoe2wxr_census.txt: S2 census hooks (see below)
+bool g_censusMute = false;  // true while WE draw (PresentFrame): our own
+                            // composite draws must not enter the census
 
 bool g_passive = false;  // logging only: no hooks, no VR, no drawing
 bool g_nohooks = false;  // active, but WITHOUT the input hooks
@@ -466,6 +522,7 @@ DWORD g_fpsSampleAt = 0;
 float g_fps = 0.0f;
 DWORD g_enterArmedAt = 0;
 DWORD g_leaveArmedAt = 0;
+DWORD g_presentSince = 0;  // sustained-presenting timer (the 800-wide match case)
 
 void UpdatePresentationState() {
   const DWORD now = GetTickCount();
@@ -498,7 +555,12 @@ void UpdatePresentationState() {
   // title menu 800x600, title movie 640x480, in-match 1920x1080 - and a
   // LOADING screen stays at the match resolution with 0 fps, which a
   // frame-rate rule reads as "menu" and drops to flat for several seconds.
-  const bool menuMode = (g_srcW > 0 && g_srcW <= 800);  // 640x480 movie, 800x600 menu
+  // Menu/movie until the game's WINDOW (backbuffer from the present
+  // parameters, never the container/screen size - the container is
+  // 1280x1024 even while the game window is 800x600) reaches match size:
+  // movie 640x480, menu 800x600, match 1280x1024 (device) / 1920x1080
+  // (desktop) / 1024x768 if configured so (sustained rule below).
+  const bool menuMode = (g_srcW > 0 && g_srcW < 1280);
 
   // Presents, not frame rate: "is the game drawing right now" is the modal
   // test. 400 ms is longer than a match's own hiccup and far shorter than it
@@ -507,20 +569,36 @@ void UpdatePresentationState() {
       g_lastGamePresentMs ? (unsigned long)(now - g_lastGamePresentMs) : 999999ul;
   const bool presenting = quietMs < 400;
 
+  // Sustained presenting at exactly 800 wide: a match configured at
+  // 800x600 (empires2 on device, measured 2026-12-08: sync ID stayed 0
+  // because TABLE never triggered and MODE_VR stayed 0). The title menu
+  // at 800x600 presents NOTHING once settled (measured, both titles), and
+  // the movie is 640 wide - so >2 s of continuous presents at >=20 fps at
+  // 800 wide cannot be a menu. This is the 800-wide twin of the
+  // resolution rule above.
+  if (presenting && g_fps >= 20.0f) {
+    if (!g_presentSince) g_presentSince = now;
+  } else {
+    g_presentSince = 0;
+  }
+  const bool sustainedPresent =
+      (g_srcW >= 800 && g_srcW < 1280 && g_presentSince &&
+       (now - g_presentSince) > 2000);
+
   if (!g_inGame) {
-    if (!menuMode && presenting) {
+    if ((!menuMode && presenting) || sustainedPresent) {
       if (!g_enterArmedAt) g_enterArmedAt = now;
       if (now - g_enterArmedAt > 500) {
         g_inGame = true;
         g_leaveArmedAt = 0;
-        wxr::Log("mode: TABLE (%dx%d, %0.0f fps) - MODE_VR=1", g_srcW, g_srcH,
-                 g_fps);
+        wxr::Log("mode: TABLE (%dx%d, %0.0f fps%s) - MODE_VR=1", g_srcW, g_srcH,
+                 g_fps, sustainedPresent && menuMode ? ", sustained presents" : "");
       }
     } else {
       g_enterArmedAt = 0;
     }
   } else {
-    if (menuMode || !presenting) {
+    if ((menuMode && !sustainedPresent) || !presenting) {
       if (!g_leaveArmedAt) g_leaveArmedAt = now;
       if (now - g_leaveArmedAt > 400) {
         g_inGame = false;
@@ -758,7 +836,9 @@ DWORD WINAPI IdlePresentThread(LPVOID) {
       // Deliberately does NOT touch g_lastGamePresentMs: that is what tells us
       // the game is still quiet. Updating it here made the pump present once
       // every 120 ms instead of every frame.
+      g_censusMute = true;  // pump presents are OUR draws, never the game's
       const HRESULT hr = PresentFrame(dev, NULL, NULL, NULL, NULL, false);
+      g_censusMute = false;
       if (FAILED(hr)) {
         // A lost device must not be hammered from a second thread. Back off and
         // try again after the next game present, which proves the device came
@@ -790,6 +870,32 @@ DWORD WINAPI IdlePresentThread(LPVOID) {
   }
   // Unreachable: the loop is the thread's whole life.
 }
+
+// Start the idle pump thread exactly once, from the Direct3DCreate9 export
+// (outside the loader lock) - NOT from DllMain. Creating a thread during
+// DLL_PROCESS_ATTACH whose first act is timeBeginPeriod (winmm load) is
+// the same loader-lock race that killed age2_x1 on device at ~2 s
+// (2026-12-08: passive boots, every active config dies pre-device; the
+// pump thread is the remaining active-only thread created in attach).
+// The pump sleeps until a device exists anyway, so starting it at first
+// Direct3DCreate9 costs nothing.
+void StartPumpOnce() {
+  static volatile LONG started = 0;
+  if (InterlockedCompareExchange(&started, 1, 0) != 0) return;
+  if (!g_freerun && g_canvasW <= 0) return;
+  if (g_passive || g_nodraw) {
+    if (g_freerun)
+      wxr::Log("idle pump requested but off in this mode (passive/nodraw)");
+    return;
+  }
+  HANDLE pump = CreateThread(NULL, 0, IdlePresentThread, NULL, 0, NULL);
+  if (pump) CloseHandle(pump);
+  wxr::Log("idle pump ON (%s) - presenting when the game goes quiet "
+           "(thread deferred out of DllMain)",
+           g_freerun ? "aoe2wxr_freerun.txt" : "canvas implies the pump");
+}
+
+void CensusFlush();  // defined below, with the census hooks
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
                                          const RECT* src, const RECT* dst,
@@ -844,9 +950,168 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
   // Skip the startup movies. Cheap, and a no-op once it has fired.
   wxr::IntroSkipTick();
 
+  // Census muted inside PresentFrame (our composite draws there); the game
+  // submitted this frame before calling Present, so unmute, flush windows.
+  g_censusMute = true;
   const HRESULT hr = PresentFrame(self, src, dst, wnd, dirty, true);
+  g_censusMute = false;
+  if (g_census) {
+    static long censusFrames = 0;
+    if (++censusFrames >= 60) {
+      censusFrames = 0;
+      CensusFlush();
+    }
+  }
   LeaveCriticalSection(&g_presentLock);
   return hr;
+}
+
+// ------------------------------------------------------------------- census
+//
+// Spike S2 at THIS layer: what does the game/cnc-ddraw actually submit to
+// D3D9 per frame - per-sprite draws (hundreds of small draws, many texture
+// binds, sprite-sized surface updates) or one whole-frame blit? Installed
+// ONLY when aoe2wxr_census.txt is present at startup (ReadFlags), so normal
+// play never carries these patches. Counts aggregate over 60 game presents
+// and flush as one CENSUS line (tools/census_report.ps1 reads them).
+// Our own composite (table quad, capture StretchRect) is muted out: the
+// census answers what the GAME submits, not what we redraw.
+//
+// Honest scope: this is the cnc-ddraw->D3D9 boundary, not raw DirectDraw.
+// A whole-frame result here kills Route C at the presentation layer; the
+// original DD-level census (inside cnc-ddraw's surfaces) would need the
+// fallback DD wrapper and is only worth building if this says otherwise.
+
+inline bool CensusOn() { return g_census && !g_censusMute; }
+
+void CensusFlush() {
+  static long windowNo = 0;
+  ++windowNo;
+  CensusCounts c;
+  c.draws = InterlockedExchange(&g_censusCounts.draws, 0);
+  c.drawsIdx = InterlockedExchange(&g_censusCounts.drawsIdx, 0);
+  c.drawsUP = InterlockedExchange(&g_censusCounts.drawsUP, 0);
+  c.drawsIdxUP = InterlockedExchange(&g_censusCounts.drawsIdxUP, 0);
+  c.prims = InterlockedExchange(&g_censusCounts.prims, 0);
+  c.updSurf = InterlockedExchange(&g_censusCounts.updSurf, 0);
+  c.updWhole = InterlockedExchange(&g_censusCounts.updWhole, 0);
+  c.updSpriteRect = InterlockedExchange(&g_censusCounts.updSpriteRect, 0);
+  c.updMedRect = InterlockedExchange(&g_censusCounts.updMedRect, 0);
+  c.updLargeRect = InterlockedExchange(&g_censusCounts.updLargeRect, 0);
+  c.updTex = InterlockedExchange(&g_censusCounts.updTex, 0);
+  c.stretch = InterlockedExchange(&g_censusCounts.stretch, 0);
+  c.setTex = InterlockedExchange(&g_censusCounts.setTex, 0);
+  c.beginScene = InterlockedExchange(&g_censusCounts.beginScene, 0);
+  c.endScene = InterlockedExchange(&g_censusCounts.endScene, 0);
+  wxr::Log("CENSUS win=%ld frames=60 draws=%ld drawsIdx=%ld drawsUP=%ld "
+           "drawsIdxUP=%ld prims=%ld updSurf=%ld updWhole=%ld updSprite=%ld "
+           "updMed=%ld updLarge=%ld updTex=%ld stretch=%ld setTex=%ld "
+           "begin=%ld end=%ld",
+           windowNo, c.draws, c.drawsIdx, c.drawsUP, c.drawsIdxUP, c.prims,
+           c.updSurf, c.updWhole, c.updSpriteRect, c.updMedRect, c.updLargeRect,
+           c.updTex, c.stretch, c.setTex, c.beginScene, c.endScene);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_UpdateSurface(IDirect3DDevice9* self,
+                                                IDirect3DSurface9* srcSurf,
+                                                const RECT* srcRect,
+                                                IDirect3DSurface9* dstSurf,
+                                                const POINT* dstPoint) {
+  if (CensusOn()) {
+    InterlockedIncrement(&g_censusCounts.updSurf);
+    if (!srcRect) {
+      InterlockedIncrement(&g_censusCounts.updWhole);
+    } else {
+      const long w = srcRect->right - srcRect->left;
+      const long h = srcRect->bottom - srcRect->top;
+      if (w <= 128 && h <= 128) {
+        InterlockedIncrement(&g_censusCounts.updSpriteRect);
+      } else if (w >= 640 || h >= 480) {
+        InterlockedIncrement(&g_censusCounts.updLargeRect);
+      } else {
+        InterlockedIncrement(&g_censusCounts.updMedRect);
+      }
+    }
+  }
+  if (!g_realUpdateSurface) return D3DERR_INVALIDCALL;
+  return g_realUpdateSurface(self, srcSurf, srcRect, dstSurf, dstPoint);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_UpdateTexture(IDirect3DDevice9* self,
+                                                IDirect3DBaseTexture9* srcTex,
+                                                IDirect3DBaseTexture9* dstTex) {
+  if (CensusOn()) InterlockedIncrement(&g_censusCounts.updTex);
+  if (!g_realUpdateTexture) return D3DERR_INVALIDCALL;
+  return g_realUpdateTexture(self, srcTex, dstTex);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_BeginScene(IDirect3DDevice9* self) {
+  if (CensusOn()) InterlockedIncrement(&g_censusCounts.beginScene);
+  if (!g_realBeginScene) return D3DERR_INVALIDCALL;
+  return g_realBeginScene(self);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_EndScene(IDirect3DDevice9* self) {
+  if (CensusOn()) InterlockedIncrement(&g_censusCounts.endScene);
+  if (!g_realEndScene) return D3DERR_INVALIDCALL;
+  return g_realEndScene(self);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_SetTexture(IDirect3DDevice9* self, DWORD stage,
+                                             IDirect3DBaseTexture9* tex) {
+  if (CensusOn()) InterlockedIncrement(&g_censusCounts.setTex);
+  if (!g_realSetTexture) return D3DERR_INVALIDCALL;
+  return g_realSetTexture(self, stage, tex);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_DrawPrimitive(IDirect3DDevice9* self,
+                                               D3DPRIMITIVETYPE type,
+                                               UINT start, UINT count) {
+  if (CensusOn()) {
+    InterlockedIncrement(&g_censusCounts.draws);
+    InterlockedExchangeAdd(&g_censusCounts.prims, (long)count);
+  }
+  if (!g_realDrawPrimitive) return D3DERR_INVALIDCALL;
+  return g_realDrawPrimitive(self, type, start, count);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_DrawIndexedPrimitive(IDirect3DDevice9* self,
+                                                      D3DPRIMITIVETYPE type,
+                                                      INT base, UINT minV,
+                                                      UINT numV, UINT startIdx,
+                                                      UINT primCount) {
+  if (CensusOn()) {
+    InterlockedIncrement(&g_censusCounts.drawsIdx);
+    InterlockedExchangeAdd(&g_censusCounts.prims, (long)primCount);
+  }
+  if (!g_realDrawIndexedPrimitive) return D3DERR_INVALIDCALL;
+  return g_realDrawIndexedPrimitive(self, type, base, minV, numV, startIdx,
+                                     primCount);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_DrawPrimitiveUP(IDirect3DDevice9* self,
+                                                 D3DPRIMITIVETYPE type,
+                                                 UINT primCount,
+                                                 const void* data, UINT stride) {
+  if (CensusOn()) {
+    InterlockedIncrement(&g_censusCounts.drawsUP);
+    InterlockedExchangeAdd(&g_censusCounts.prims, (long)primCount);
+  }
+  if (!g_realDrawPrimitiveUP) return D3DERR_INVALIDCALL;
+  return g_realDrawPrimitiveUP(self, type, primCount, data, stride);
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_DrawIndexedPrimitiveUP(
+    IDirect3DDevice9* self, D3DPRIMITIVETYPE type, UINT minV, UINT numV,
+    UINT primCount, const void* indices, D3DFORMAT indexFmt, const void* verts,
+    UINT stride) {
+  if (CensusOn()) {
+    InterlockedIncrement(&g_censusCounts.drawsIdxUP);
+    InterlockedExchangeAdd(&g_censusCounts.prims, (long)primCount);
+  }
+  if (!g_realDrawIndexedPrimitiveUP) return D3DERR_INVALIDCALL;
+  return g_realDrawIndexedPrimitiveUP(self, type, minV, numV, primCount,
+                                       indices, indexFmt, verts, stride);
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_StretchRect(IDirect3DDevice9* self,
@@ -856,6 +1121,9 @@ HRESULT STDMETHODCALLTYPE Hooked_StretchRect(IDirect3DDevice9* self,
                                                    const RECT* dstRect,
                                                    D3DTEXTUREFILTERTYPE filter) {
   if (!g_realStretch) return D3DERR_INVALIDCALL;
+
+  if (CensusOn() && !g_inOurStretch)
+    InterlockedIncrement(&g_censusCounts.stretch);
 
   // Our own capture goes through this same pointer; ignore it.
   if (!g_inOurStretch && srcRect && dstRect) {
@@ -956,6 +1224,43 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
     wxr::Log("device hooks: Present=%d Reset=%d StretchRect=%d  probe=%d",
              p ? 1 : 0, r ? 1 : 0, s ? 1 : 0, g_probe ? 1 : 0);
     if (!p) wxr::Log("FATAL: could not hook Present - nothing will be drawn");
+
+    // Census hooks (marker-gated at startup; absent marker = no patches at
+    // all, so a normal run's vtable is exactly what it was before S2).
+    if (g_census) {
+      const bool u1 = PatchSlot(*out, kIDirect3DDevice9_UpdateSurface,
+                                (void*)&Hooked_UpdateSurface,
+                                (void**)&g_realUpdateSurface);
+      const bool u2 = PatchSlot(*out, kIDirect3DDevice9_UpdateTexture,
+                                (void*)&Hooked_UpdateTexture,
+                                (void**)&g_realUpdateTexture);
+      const bool b1 = PatchSlot(*out, kIDirect3DDevice9_BeginScene,
+                                (void*)&Hooked_BeginScene,
+                                (void**)&g_realBeginScene);
+      const bool b2 = PatchSlot(*out, kIDirect3DDevice9_EndScene,
+                                (void*)&Hooked_EndScene,
+                                (void**)&g_realEndScene);
+      const bool t1 = PatchSlot(*out, kIDirect3DDevice9_SetTexture,
+                                (void*)&Hooked_SetTexture,
+                                (void**)&g_realSetTexture);
+      const bool d1 = PatchSlot(*out, kIDirect3DDevice9_DrawPrimitive,
+                                (void*)&Hooked_DrawPrimitive,
+                                (void**)&g_realDrawPrimitive);
+      const bool d2 = PatchSlot(*out, kIDirect3DDevice9_DrawIndexedPrimitive,
+                                (void*)&Hooked_DrawIndexedPrimitive,
+                                (void**)&g_realDrawIndexedPrimitive);
+      const bool d3 = PatchSlot(*out, kIDirect3DDevice9_DrawPrimitiveUP,
+                                (void*)&Hooked_DrawPrimitiveUP,
+                                (void**)&g_realDrawPrimitiveUP);
+      const bool d4 = PatchSlot(*out, kIDirect3DDevice9_DrawIndexedPrimitiveUP,
+                                (void*)&Hooked_DrawIndexedPrimitiveUP,
+                                (void**)&g_realDrawIndexedPrimitiveUP);
+      wxr::Log("census: hooks UpdateSurface=%d UpdateTexture=%d Begin=%d "
+               "End=%d SetTexture=%d DrawPrim=%d DrawIdx=%d DrawUP=%d "
+               "DrawIdxUP=%d",
+               u1 ? 1 : 0, u2 ? 1 : 0, b1 ? 1 : 0, b2 ? 1 : 0, t1 ? 1 : 0,
+               d1 ? 1 : 0, d2 ? 1 : 0, d3 ? 1 : 0, d4 ? 1 : 0);
+    }
   } else {
     wxr::LogV("device hooks: already installed on this vtable");
   }
@@ -1155,6 +1460,16 @@ void ReportWrapper() {
 
 void ReadFlags() {
   char path[MAX_PATH];
+
+  // Spike S2 census: marker present at startup installs the counting hooks
+  // in Hooked_CreateDevice. Read here (DllMain time), never mid-session.
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_census.txt",
+              wxr::ModuleDir());
+  g_census = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+  if (g_census)
+    wxr::Log("census: ON (aoe2wxr_census.txt) - counting D3D9 submissions, "
+             "flushing every 60 presents");
+
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_noprobe.txt",
               wxr::ModuleDir());
   if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) g_probe = false;
@@ -1260,8 +1575,11 @@ extern "C" int AeWrapperScales() {
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
   // Stage 4: the XrApi client starts here, not in DllMain - this is the first
   // moment we are called outside the loader lock, and it is early enough to
-  // catch every frame.
-  if (!g_passive) wxr::XrInit();
+  // catch every frame. Deferred to its own thread (XrInitAsync): age2_x1
+  // on device exits at exactly this call with inline socket setup
+  // (2026-12-08 bisect), empires2 survives it - do not inline it again.
+  if (!g_passive) wxr::XrInitAsync();
+  StartPumpOnce();  // pump thread creation deferred out of DllMain (see there)
 
   static PFN_Direct3DCreate9 real = NULL;
   if (!real) real = (PFN_Direct3DCreate9)RealProc("Direct3DCreate9");
@@ -1400,20 +1718,12 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
       // stall at "waiting for Direct3DCreate9".
       wxr::IntroSkipInit(g_passive);
 
-      // The idle pump needs the device and our draw, so it exists only where
-      // both do.
-      // A canvas is useless without the pump: the menu stops presenting, so
-      // nothing would ever trigger the lazy creation or keep the table alive.
-      if ((g_freerun || g_canvasW > 0) && !g_passive && !g_nodraw) {
-        EnsurePresentLock();
-        HANDLE pump = CreateThread(NULL, 0, IdlePresentThread, NULL, 0, NULL);
-        if (pump) CloseHandle(pump);
-        wxr::Log("idle pump ON (%s) - presenting when the game goes quiet",
-                 g_freerun ? "aoe2wxr_freerun.txt"
-                           : "canvas implies the pump");
-      } else if (g_freerun) {
-        wxr::Log("idle pump requested but off in this mode (passive/nodraw)");
-      }
+      // The idle pump thread is NOT created here any more: creating threads
+      // (whose first act loads winmm via timeBeginPeriod) during
+      // DLL_PROCESS_ATTACH is the loader-lock race that killed age2_x1 on
+      // device at ~2 s (2026-12-08). StartPumpOnce() runs from the
+      // Direct3DCreate9 export instead - outside the lock, still early
+      // enough (the pump waits for a device + 8 s gate regardless).
 
       // Canvas probe: does the VR renderer show OUR window? One marker, one
       // magenta window, one glance in the headset. See probe_window.cpp.

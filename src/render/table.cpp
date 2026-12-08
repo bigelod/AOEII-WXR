@@ -11,14 +11,32 @@ namespace wxr {
 namespace {
 
 // Eye height 1.50 m: the owner's decision (QC 2026-11-30). It was 1.60 while the
-// table was being placed; 1.50 is the shipping default and what the launcher
-// writes into aoe2wxr_table.txt.
-TableGeom g_table = {1.50f, 0.75f, 1.60f, 1.20f, 0.35f, 90.0f};
+// table was being placed; 1.50 is the shipping default and what the shipped
+// aoe2wxr_table.txt carries. The transform defaults are the identity: a
+// config with no table_x/z/yaw/scale keys behaves exactly as before.
+TableGeom g_table = {1.50f, 0.75f, 1.60f, 1.20f, 0.35f, 90.0f,
+                     0.0f,  0.0f,  0.0f,  1.0f};
 bool g_loaded = false;
 FILETIME g_stamp = {0, 0};
 
 void Apply(const char* key, const char* value) {
   const float v = (float)atof(value);
+
+  // Signed transform keys first: zero and negatives are real values here,
+  // which the guard below (written for the all-positive geometry keys)
+  // would wrongly reject.
+  if (strcmp(key, "table_x") == 0)   { g_table.tableX = v; return; }
+  if (strcmp(key, "table_z") == 0)   { g_table.tableZ = v; return; }
+  if (strcmp(key, "table_yaw") == 0) {
+    g_table.tableYaw = v < -180.0f ? -180.0f : (v > 180.0f ? 180.0f : v);
+    return;
+  }
+  if (strcmp(key, "table_scale") == 0) {
+    if (v <= 0.0f) return;  // a zero-size table is unrecoverable: nonsense
+    g_table.tableScale = v < 0.3f ? 0.3f : (v > 3.0f ? 3.0f : v);
+    return;
+  }
+
   if (v <= 0.0f && strcmp(key, "table_y") != 0) return;  // nonsense, keep
 
   if (strcmp(key, "eye_height") == 0)      g_table.eyeHeight = v;
@@ -39,9 +57,10 @@ void Load() {
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE) {
     Log("table: no config, using defaults (eye=%.2f y=%.2f w=%.2f d=%.2f "
-        "near=%.2f fov=%.0f)",
+        "near=%.2f fov=%.0f x=%.2f z=%.2f yaw=%.1f scale=%.2f)",
         g_table.eyeHeight, g_table.tableY, g_table.tableW, g_table.tableD,
-        g_table.tableNear, g_table.fovY);
+        g_table.tableNear, g_table.fovY, g_table.tableX, g_table.tableZ,
+        g_table.tableYaw, g_table.tableScale);
     return;
   }
 
@@ -77,9 +96,10 @@ void Load() {
   }
 
   Log("table: config loaded (eye=%.2f y=%.2f w=%.2f d=%.2f near=%.2f "
-      "fov=%.0f)",
+      "fov=%.0f x=%.2f z=%.2f yaw=%.1f scale=%.2f)",
       g_table.eyeHeight, g_table.tableY, g_table.tableW, g_table.tableD,
-      g_table.tableNear, g_table.fovY);
+      g_table.tableNear, g_table.fovY, g_table.tableX, g_table.tableZ,
+      g_table.tableYaw, g_table.tableScale);
 }
 
 }  // namespace

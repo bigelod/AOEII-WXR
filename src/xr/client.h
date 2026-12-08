@@ -44,6 +44,11 @@ struct XrState {
 // fatal - the game must still run without us.
 bool XrInit();
 
+// Deferred form: XrInit on its own thread. Call from the Direct3DCreate9
+// export instead of XrInit - age2_x1 on device dies at the export call
+// when socket setup runs inline on the game's init thread (2026-12-08).
+void XrInitAsync();
+
 // The latest state. Never null; `valid` is false until the first packet.
 const XrState& XrGetState();
 

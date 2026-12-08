@@ -97,8 +97,27 @@ void WriteHandshake() {
   WriteFileText(g_inputVersionPath, "0.1");
 }
 
+// Lazy InputAPI client setup. This used to run at SkipWatchThread start,
+// but that thread is spawned from a tick poll that can fire DURING
+// DLL_PROCESS_ATTACH - and WSAStartup loads ws2_32 under the loader lock.
+// Measured on device 2026-12-08: age2_x1 dies cleanly at ~2 s in exactly
+// that shape (hooks installed, no Direct3DCreate9, socket-deferred log line
+// then silence), while empires2 wins the same race by timing luck. The
+// first actual use is the watcher's >=6 s fallback click, by when the
+// loader lock is long released - so set up there, on first use.
+bool EnsureInputApiClient() {
+  if (g_wsa) return true;
+  WSADATA wsa;
+  g_wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+  if (g_wsa) WriteHandshake();
+  Log("skip: InputAPI client ready (wsa=%d) - lazy first-use setup, off the "
+      "loader lock",
+      g_wsa ? 1 : 0);
+  return g_wsa;
+}
+
 void SendInputApiEscape() {
-  if (!g_wsa) return;
+  if (!EnsureInputApiClient()) return;
 
   SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == INVALID_SOCKET) {
@@ -239,15 +258,10 @@ int GameClientWidth() {
 // fallback - it is the one transport proven on the headset. That costs a menu
 // click at worst, and only when the intro is still up six seconds in.
 DWORD WINAPI SkipWatchThread(LPVOID) {
-  // The InputAPI client is set up HERE, not in DllMain: WSAStartup under the
-  // loader lock is what killed age2_x1 before it ever made a device.
-  if (g_transport == kInputApi && !g_wsa) {
-    WSADATA wsa;
-    g_wsa = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
-    WriteHandshake();
-    Log("skip: InputAPI client ready (wsa=%d) - set up off the loader lock",
-        g_wsa ? 1 : 0);
-  }
+  // No socket setup here any more: this thread can start while DllMain is
+  // still under the loader lock (spawned by the tick thread's first poll),
+  // and WSAStartup there is what killed age2_x1 on device at ~2 s (see
+  // EnsureInputApiClient, which sets up lazily at first use instead).
 
   // Poke on a SCHEDULE, not on a window class or a resolution.
   //

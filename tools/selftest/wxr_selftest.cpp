@@ -1,17 +1,26 @@
-// AOEII-WXR - self test (scaffolding for the BOOTING problem only).
+// AOEII-WXR - self test (lean rewrite, 2026-12-07; auto-bisect 2026-12-08).
 //
-// Four configurations per title, because the question is "which layer stops the
-// game starting", and each configuration removes exactly one layer:
+// One MOD ON run per installed title. Boot the game, let the intro skip
+// itself, send a synthetic 6DOF pose sweep (desktop only — on a headset
+// the runtime supplies real poses), kill the game at the deadline, and
+// check the mod's own log for: DLL loaded (stamp line), intro skipped,
+// device created, our drawing ran, XrApi client present, input hooks
+// installed, camera reacted to poses, process survived.
 //
-//   MOD ON            everything: XrApi, drawing, input hooks
-//   MOD ON / nohooks  same, minus the three IAT hook installs
-//   MOD ON / nodraw   same, minus our drawing
-//   MOD OFF           passive: logging only, nothing installed
+// If MOD ON fails, the harness bisects BY ITSELF (the owner cannot easily
+// add/rename marker files on a headset): retry with input hooks off,
+// then also skip/EULA threads off, then passive (logging only). One
+// variable changes per step; the summary names the first configuration
+// that boots. Exit code 0 only if every title passes in NORMAL mode.
 //
-// Human input: holding A + X on the controller reports "I could not click
-// EXIT" for the current run. It listens on 7873 - the runtime's spare copy -
-// so it does not fight the game's own client on 7872. Latched: a chord held
-// from the previous run cannot fire twice.
+// No dialogs. Markers are set and cleared by the harness only — they are
+// removed at the end of every run (a leftover probe marker once
+// magentafied a normal launch). Usage:
+//   aoe2wxr_selftest.exe [secondsPerTitle]
+// default 45 s desktop, 30 s headset; legacy "quick"/"auto" tokens are
+// accepted and ignored except numbers. Summary goes to
+// selftest_summary.txt beside this exe; raw logs are preserved beside
+// each title as selftest_<title>_<mode>_<timestamp>.txt.
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -27,20 +36,12 @@
 namespace {
 
 char g_root[MAX_PATH] = {0};
-int g_waitSeconds = 120;  // overridable: aoe2wxr_selftest.exe 30
-                          // On a headset 60 s is plenty: the boot evidence is in
-                          // the first seconds and the player can quit early. Ten
-                          // runs at two minutes is twenty minutes of staring at a
-                          // black screen otherwise.
+int g_waitSeconds = 45;
+bool g_onDevice = false;
 
-volatile LONG g_exitFail = 0;
-
-// The game switches the PRIMARY display to its own mode (800x600 measured) even
-// with a windowed device, and killing it - which is exactly what this harness
-// does - leaves the desktop there. On a multi-monitor desktop that is worse than
-// untidy: it shrinks the monitor the owner is working on after every run.
-//
-// So the mode is captured once at startup and restored after each run.
+// The game switches the PRIMARY display to its own mode (800x600 measured)
+// even with a windowed device, and killing it leaves the desktop there.
+// Capture once, restore after every run.
 DEVMODEA g_origMode;
 bool g_haveOrigMode = false;
 
@@ -53,18 +54,15 @@ void CaptureDisplayMode() {
 
 void RestoreDisplayMode() {
   if (!g_haveOrigMode) return;
-  const LONG r = ChangeDisplaySettingsA(&g_origMode, 0);
-  if (r != DISP_CHANGE_SUCCESSFUL) {
-    // Say it rather than leave a shrunk desktop to be blamed on something else
-    ChangeDisplaySettingsA(NULL, 0);  // back to the registry default
-  }
+  if (ChangeDisplaySettingsA(&g_origMode, 0) != DISP_CHANGE_SUCCESSFUL)
+    ChangeDisplaySettingsA(NULL, 0);
 }
 
 struct Target {
   const char* label;
   const char* relExe;
   const char* logStem;
-  const char* shortName;  // used in preserved log names
+  const char* shortName;
 };
 
 Target g_targets[2] = {
@@ -76,32 +74,47 @@ bool FileExists(const char* p) {
   return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
 }
 
+// ------------------------------------------------------------------ modes
+// The bisect ladder. Each step changes ONE variable from the previous:
+//   kNormal   everything on (freerun pump on, as in normal play)
+//   kNoHooks  input IAT hooks off
+//   kNoSkip   + skip/EULA threads off (noskip marker)
+//   kPassive  logging only (control: no hooks, no XrApi, no draw, no pump)
+enum class Mode { kNormal, kNoHooks, kNoSkip, kPassive };
+
+const char* ModeName(Mode m) {
+  switch (m) {
+    case Mode::kNormal: return "on";
+    case Mode::kNoHooks: return "nohooks";
+    case Mode::kNoSkip: return "nohooks+noskip";
+    case Mode::kPassive: return "passive";
+  }
+  return "?";
+}
+
+const char* ModeLabel(Mode m) {
+  switch (m) {
+    case Mode::kNormal: return "MOD ON";
+    case Mode::kNoHooks: return "MOD ON + nohooks";
+    case Mode::kNoSkip: return "MOD ON + nohooks + noskip";
+    case Mode::kPassive: return "MOD OFF (passive)";
+  }
+  return "?";
+}
+
 // ---------------------------------------------------------------- 6DOF sweep
-//
-// Sends synthetic head poses to the game's XrApi client (127.0.0.1:7872) once
-// the menu is up, so head tracking is TESTED rather than assumed:
-//
-//   yaw/pitch   figure eight    yaw = A sin(t), pitch = B sin(2t)
-//   roll        sine            +/- 175 deg left and right
-//
-// The mod logs `camera: ... roll=+NN.N deg` once a second when a pose is
-// valid, so the harness can prove the pose arrived AND that the camera maths
-// reacted: roll span, and whether the forward vector actually moved.
 volatile LONG g_poseRun = 0;
 volatile LONG g_poseSent = 0;
-bool g_onDevice = false;  // Z:\ exists: the runtime feeds the game real poses
 
 void QuatMul(const double a[4], const double b[4], double out[4]) {
-  // Hamilton product, (x,y,z,w).
   out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
   out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
-  out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+  out[2] = a[3] * b[2] - a[0] * b[1] + a[1] * b[3] + a[2] * b[0];
   out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
 }
 
 DWORD WINAPI PoseSweepThread(LPVOID) {
-  Sleep(8000);  // past the intro skip; the client is listening long before this
-
+  Sleep(8000);
   SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == INVALID_SOCKET) return 0;
   sockaddr_in to;
@@ -115,18 +128,9 @@ DWORD WINAPI PoseSweepThread(LPVOID) {
   while (InterlockedCompareExchange(&g_poseRun, 1, 1) == 1 &&
          (GetTickCount() - t0) < 9000) {
     const double t = (GetTickCount() - t0) / 1000.0;
-
-    // A REALISTIC head, not a spinning gimbal. The owner's guidance: roll is
-    // about +/-20 degrees, slowly left then right, and a head is on a neck - it
-    // cannot roll in place. As it rolls, the eye leans sideways and dips
-    // slightly, because the pivot is the neck, not the eye.
-    //
-    //   roll   20 deg  sin, period ~7.9 s   (slow left/right)
-    //   yaw    12 deg  and pitch 8 deg, slower still
-    //   lean   8 cm sideways OPPOSITE the roll, 1-2 cm dip at the extremes
     const double p = t * 0.8;
     const double roll = 20.0 * sin(p);
-    const double leanX = -0.08 * sin(p);              // neck pivot, not the eye
+    const double leanX = -0.08 * sin(p);
     const double leanY = -0.012 * (1.0 - cos(2.0 * p));
     const double yaw = 12.0 * sin(t * 0.45);
     const double pitch = 8.0 * sin(t * 0.6 + 1.0);
@@ -141,7 +145,6 @@ DWORD WINAPI PoseSweepThread(LPVOID) {
     QuatMul(qy, qp, q1);
     QuatMul(q1, qr, q);
 
-    // client0 <29 floats> <21 bools> <hmd name>
     char msg[512];
     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
                 "client0 0 0 0 1 0 0 -0.2 0 0.1 0 0 0 1 0 0 0.2 0 0.1 "
@@ -154,7 +157,6 @@ DWORD WINAPI PoseSweepThread(LPVOID) {
     ++frame;
     Sleep(16);
   }
-
   closesocket(s);
   return 0;
 }
@@ -183,12 +185,11 @@ bool Has(const char* hay, const char* needle) {
   return strstr(hay, needle) != NULL;
 }
 
-// What the mod''s own camera log says about the pose sweep.
 struct PoseResult {
   int lines;
   bool haveRoll;
   float rollMin, rollMax;
-  float fwdSpan;  // largest movement of any forward component
+  float fwdSpan;
 };
 
 PoseResult ReadPoseResult(const char* text) {
@@ -196,7 +197,6 @@ PoseResult ReadPoseResult(const char* text) {
   ZeroMemory(&r, sizeof(r));
   float fMin[3] = {9e9f, 9e9f, 9e9f}, fMax[3] = {-9e9f, -9e9f, -9e9f};
   bool haveFwd = false;
-
   const char* p = text;
   while ((p = strstr(p, "camera:")) != NULL) {
     ++r.lines;
@@ -206,7 +206,6 @@ PoseResult ReadPoseResult(const char* text) {
     const size_t n = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
     memcpy(line, p, n);
     line[n] = 0;
-
     const char* rp = strstr(line, "roll=");
     if (rp) {
       const float v = (float)atof(rp + 5);
@@ -232,7 +231,6 @@ PoseResult ReadPoseResult(const char* text) {
     }
     p += 7;
   }
-
   if (haveFwd) {
     for (int i = 0; i < 3; ++i) {
       const float span = fMax[i] - fMin[i];
@@ -246,19 +244,19 @@ void BuildPath(char* out, size_t cap, const char* rel) {
   _snprintf_s(out, cap, _TRUNCATE, "%s\\%s", g_root, rel);
 }
 
-// Markers must be written into the DIRECTORY OF THE EXE BEING LAUNCHED: the
-// DLL reads them from its own ModuleDir, so a marker in the install root is
-// invisible to age2_x1\age2_x1.exe. Getting this wrong made nohooks silently
-// run as active and MOD OFF find no log at all.
-void WriteMarker(const char* dir, const char* name, const char* text) {
-  char p[MAX_PATH];
-  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\%s", dir, name);
-  HANDLE h = CreateFileA(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                         FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE) return;
-  DWORD n = 0;
-  if (text && text[0]) WriteFile(h, text, (DWORD)strlen(text), &n, NULL);
-  CloseHandle(h);
+// Every marker the harness ever sets. Deleted at the end of every run so
+// nothing outlives us (a leftover probe marker once magentafied a launch).
+void DeleteTransientMarkers(const char* dir) {
+  static const char* kNames[] = {
+      "aoe2wxr_passive.txt", "aoe2wxr_nohooks.txt", "aoe2wxr_nodraw.txt",
+      "aoe2wxr_probe.txt",   "aoe2wxr_canvas.txt",  "aoe2wxr_census.txt",
+      "aoe2wxr_freerun.txt", "aoe2wxr_noskip.txt",  "aoe2wxr_clicks.txt",
+  };
+  for (int i = 0; i < (int)(sizeof(kNames) / sizeof(kNames[0])); ++i) {
+    char p[MAX_PATH];
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\%s", dir, kNames[i]);
+    DeleteFileA(p);
+  }
 }
 
 void SetMarker(const char* dir, const char* name, bool on) {
@@ -271,6 +269,39 @@ void SetMarker(const char* dir, const char* name, bool on) {
   } else {
     DeleteFileA(p);
   }
+}
+
+// The mod's click replay (click_script.cpp) drives menu -> skirmish with
+// posted messages, so a self-test run reaches TABLE mode on its own - on
+// a headset the owner cannot be clicking through menus at the same time
+// as wearing the HMD for the pose check. Coordinates are the recorded
+// 800x600 menu clicks (tools/census_clicks.template.txt, 2026-12-01);
+// menu resolution is 800x600 on desktop and device alike.
+void WriteClicks(const char* dir) {
+  static const char* kClicks =
+      "441 349 2000\r\n"
+      "570 357 2000\r\n"
+      "365 87 2500\r\n"
+      "537 171 4000\r\n"
+      "79 564 3000\r\n"
+      "wait 60000\r\n";
+  char p[MAX_PATH];
+  _snprintf_s(p, sizeof(p), "%s\\aoe2wxr_clicks.txt", dir);
+  HANDLE h = CreateFileA(p, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return;
+  DWORD n = 0;
+  WriteFile(h, kClicks, (DWORD)strlen(kClicks), &n, NULL);
+  CloseHandle(h);
+}
+
+void ApplyMode(const char* dir, Mode m) {
+  DeleteTransientMarkers(dir);
+  SetMarker(dir, "aoe2wxr_freerun.txt", m != Mode::kPassive);
+  SetMarker(dir, "aoe2wxr_nohooks.txt",
+            m == Mode::kNoHooks || m == Mode::kNoSkip);
+  SetMarker(dir, "aoe2wxr_noskip.txt", m == Mode::kNoSkip);
+  SetMarker(dir, "aoe2wxr_passive.txt", m == Mode::kPassive);
 }
 
 void WriteVersionFile() {
@@ -290,61 +321,18 @@ void WriteVersionFile() {
   CloseHandle(h);
 }
 
-DWORD WINAPI ListenerThread(LPVOID) {
-  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (s == INVALID_SOCKET) return 0;
-
-  sockaddr_in addr;
-  ZeroMemory(&addr, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(7873);
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (bind(s, (sockaddr*)&addr, sizeof(addr)) != 0) {
-    closesocket(s);
-    return 0;
-  }
-
-  char buf[2048];
-  bool armed = true;
-  for (;;) {
-    const int n = recvfrom(s, buf, sizeof(buf) - 1, 0, NULL, NULL);
-    if (n <= 0) continue;
-    buf[n] = 0;
-
-    // Skip prefix and 29 numeric fields, then read the bool string.
-    const char* p = buf;
-    int fields = 0;
-    while (*p && fields < 30) {  // prefix + 28 floats + frame id
-      while (*p && *p != ' ') ++p;
-      while (*p == ' ') ++p;
-      ++fields;
-    }
-    char bools[64] = {0};
-    int i = 0;
-    while (*p && *p != ' ' && *p != '\r' && *p != '\n' && i < 63)
-      bools[i++] = *p++;
-    bools[i] = 0;
-
-    // A = index 10, X = index 8. Latch, then re-arm only once released.
-    const bool held = (bools[8] == 'T' && bools[10] == 'T');
-    if (held) {
-      if (armed) {
-        InterlockedExchange(&g_exitFail, 1);
-        armed = false;
-      }
-    } else {
-      armed = true;
-    }
-  }
-}
-
-// Returns true if this configuration behaved as expected.
-bool RunOne(const Target& t, bool passive, bool nohooks, bool nodraw,
-            bool canvas, bool pose, bool probe, char* report, size_t cap) {
+// One run in one configuration. Expectations follow the mode: passive must
+// have NO hooks/XrApi/draw; nohooks must show the disabled line and no IAT
+// installs; noskip must NOT skip the intro (movies play) but must boot;
+// normal must pass everything including poses.
+bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
+            bool* installed) {
+  *installed = true;
   char exe[MAX_PATH], dir[MAX_PATH], log[MAX_PATH];
   BuildPath(exe, sizeof(exe), t.relExe);
   if (!FileExists(exe)) {
-    _snprintf_s(report, cap, _TRUNCATE, "%s: NOT INSTALLED\r\n", t.label);
+    *installed = false;
+    _snprintf_s(report, cap, _TRUNCATE, "%s: NOT INSTALLED (skipped)\r\n", t.label);
     return true;
   }
 
@@ -352,45 +340,15 @@ bool RunOne(const Target& t, bool passive, bool nohooks, bool nodraw,
   char* slash = strrchr(dir, '\\');
   if (slash) *slash = 0;
 
-  _snprintf_s(log, sizeof(log), _TRUNCATE, "%s\\%s%s.log", dir, t.logStem,
+  const bool passive = (mode == Mode::kPassive);
+  // The mod itself suffixes passive logs (log.cpp): aoe2wxr_passive.log /
+  // aoe2wxr_x1_passive.log. Read the file this mode actually wrote.
+  _snprintf_s(log, sizeof(log), "%s\\%s%s.log", dir, t.logStem,
               passive ? "_passive" : "");
   DeleteFileA(log);
 
-  SetMarker(dir, "aoe2wxr_passive.txt", passive);
-  SetMarker(dir, "aoe2wxr_nohooks.txt", nohooks);
-  SetMarker(dir, "aoe2wxr_nodraw.txt", nodraw);
-  // The launcher enables the idle pump for normal play. Clear it here so the
-  // boot result measures the mod, not the pump - a second thread on the device
-  // is exactly the kind of thing that would muddy a crash.
-  // The 6DOF sweep needs something to RENDER with: the game stops presenting
-  // at the menu, and the composite lives inside Present. The pump is exactly
-  // that, so the pose configuration turns it on - and only that one, so a boot
-  // result is still measured without a second thread touching the device.
-  SetMarker(dir, "aoe2wxr_freerun.txt", pose);
-
-  // The canvas experiment: the mod creates its own swap chain on the game
-  // window at the display size and presents it over the game's. On the device
-  // this is the one run that answers whether the runtime captures it.
-  if (canvas) {
-    WriteMarker(dir, "aoe2wxr_canvas.txt", "display");
-  } else {
-    char cp[MAX_PATH];
-    _snprintf_s(cp, sizeof(cp), _TRUNCATE, "%s\\aoe2wxr_canvas.txt", dir);
-    DeleteFileA(cp);
-  }
-
-  // Canvas probe: a full-screen magenta window of our own. The RESULT is
-  // visual - what the headset shows - so this run exists to put it in front of
-  // a human and to say in the report that the window was created.
-  {
-    char pp[MAX_PATH];
-    _snprintf_s(pp, sizeof(pp), _TRUNCATE, "%s\\aoe2wxr_probe.txt", dir);
-    if (probe) {
-      WriteMarker(dir, "aoe2wxr_probe.txt", "probe");
-    } else {
-      DeleteFileA(pp);
-    }
-  }
+  ApplyMode(dir, mode);
+  if (mode == Mode::kNormal) WriteClicks(dir);  // reach a skirmish unaided
 
   STARTUPINFOA si;
   ZeroMemory(&si, sizeof(si));
@@ -399,20 +357,13 @@ bool RunOne(const Target& t, bool passive, bool nohooks, bool nodraw,
   ZeroMemory(&pi, sizeof(pi));
 
   if (!CreateProcessA(exe, NULL, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
-    SetMarker(dir, "aoe2wxr_passive.txt", false);
-    SetMarker(dir, "aoe2wxr_nohooks.txt", false);
-    SetMarker(dir, "aoe2wxr_nodraw.txt", false);
-    _snprintf_s(report, cap, _TRUNCATE,
-                "%s [%s]: COULD NOT START (err %lu)\r\n", t.label,
-                passive ? "MOD OFF" : "MOD ON", GetLastError());
+    _snprintf_s(report, cap, _TRUNCATE, "%s [%s]: COULD NOT START (err %lu)\r\n", t.label,
+                ModeLabel(mode), GetLastError());
+    DeleteTransientMarkers(dir);
     return false;
   }
 
-  // 6DOF: on a DESKTOP there is no runtime, so the poses are synthesised. On
-  // hardware the HMD is already feeding the game's client on 7872 and
-  // injecting our own would fight it - so there we send nothing and simply
-  // check that the real poses reached the camera.
-  const bool sweep = pose && !g_onDevice;
+  const bool sweep = !g_onDevice && mode == Mode::kNormal;
   if (sweep) {
     InterlockedExchange(&g_poseSent, 0);
     InterlockedExchange(&g_poseRun, 1);
@@ -436,427 +387,257 @@ bool RunOne(const Target& t, bool passive, bool nohooks, bool nodraw,
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   Sleep(200);
-  RestoreDisplayMode();  // the game left the primary monitor in its own mode
+  RestoreDisplayMode();
+  DeleteTransientMarkers(dir);
   Sleep(200);
-
-  SetMarker(dir, "aoe2wxr_passive.txt", false);
-  SetMarker(dir, "aoe2wxr_nohooks.txt", false);
-  SetMarker(dir, "aoe2wxr_nodraw.txt", false);
-  {  // the probe marker must not survive the run, or every later launch is
-     // magenta and the next person thinks the mod is broken
-    char pm[MAX_PATH];
-    _snprintf_s(pm, sizeof(pm), _TRUNCATE, "%s\\aoe2wxr_probe.txt", dir);
-    DeleteFileA(pm);
-  }
 
   const char* text = ReadLog(log);
   if (!text[0]) {
-    _snprintf_s(report, cap, _TRUNCATE,
-                "%s [%s]: NO LOG - the DLL never loaded\r\n", t.label,
-                passive ? "MOD OFF" : "MOD ON");
+    _snprintf_s(report, cap, _TRUNCATE, "%s [%s]: NO LOG - the DLL never loaded\r\n",
+                t.label, ModeLabel(mode));
     return false;
   }
 
-  const bool device = Has(text, "Direct3DCreate9(sdk");
-  const bool present = Has(text, "Present: first frame");
-  const bool isPassive = Has(text, "PASSIVE mode");
-  const bool nohooksApplied = Has(text, "HOOKS DISABLED by aoe2wxr_nohooks.txt");
-  const bool windowed = Has(text, "CreateDevice:") && Has(text, "windowed=1");
-  // "table up" is emitted by our draw, and by nothing else.
-  // "table up" (head pose present) or "fullscreen up" (no pose, desktop): both
-  // mean our draw ran, and nothing else emits either line.
-  const bool drew = Has(text, "composite: table up") ||
-                    Has(text, "composite: fullscreen up") ||
-                    Has(text, "composite: FLAT up");
-  // The input IAT hooks log a count; 0 means the patch found nothing to patch.
-  const bool inputHooks = Has(text, "msg: input IAT hooks=") &&
-                          !Has(text, "msg: input IAT hooks=0");
-  // Only an active run starts an XrApi client.
-  const bool xrClient = Has(text, "xr: listening");
-  const bool chainCreated = Has(text, "own swap chain");
-  const bool chainPresented = Has(text, "canvas: presenting our");
-  const bool probeWindow = Has(text, "probe: window");
-  const PoseResult pr = ReadPoseResult(text);
-  const float rollSpan = pr.haveRoll ? (pr.rollMax - pr.rollMin) : 0.0f;
-  // Desktop: the synthesised sweep must move the camera through a full roll.
-  // Device: the real HMD must reach the camera at all - the player is asked to
-  // look around, and a head that never moves is not a failure of the mod.
-  const bool poseSent = sweep && g_poseSent > 100;
-  const bool poseReached = pose && (g_onDevice ? pr.lines >= 1 : pr.lines >= 2);
-  // +/-20 degrees of roll gives a span near 40, so the old 90-degree bar would
-  // fail a correct run. 25 is comfortably above noise and well below 40.
-  const bool poseRolled = !sweep || (pr.haveRoll && rollSpan >= 25.0f);
-  const bool poseMoved = !sweep || (pr.fwdSpan >= 0.05f);
-  // A run shorter than ~20 s cannot show a roll span: the pump starts 8 s after
-  // the first frame and the heartbeat is every 5 s. Report, do not fail.
-  const bool enoughTime = g_waitSeconds >= 20;
-  const bool poseOk =
-      !pose || (poseReached && (!sweep || enoughTime)) ||
-      (pose && !enoughTime && poseReached);
-  const bool canvasConfigured = Has(text, "canvas: ") && !Has(text, "canvas: off");
-  const bool windowAtCanvas = Has(text, "canvas: window client is now");
-  const int creates = CountOccurrences(text, "CreateDevice:");
-
-  // What each configuration PROMISES. Passive is the control: no input hooks,
-  // no XrApi client, no draw. It still hooks D3D9 and creates the frame texture
-  // - that is unavoidable when we ARE d3d9.dll - so "drew" is the honest test
-  // of "our drawing is off", not the texture-creation line.
-  // windowed is reported, not required. The device is EXCLUSIVE FULLSCREEN on
-  // every run (windowed=0), which is normal hardware behaviour, and failing it
-  // there would make every device run red for the wrong reason.
-  bool ok = device && present && alive && creates < 10 && poseOk;
-  if (passive) {
-    ok = ok && isPassive && !inputHooks && !xrClient && !drew;
-  } else if (nohooks) {
-    ok = ok && nohooksApplied && !isPassive && !inputHooks;
-  } else {
-    ok = ok && !isPassive && inputHooks && (nodraw ? !drew : drew);
-  }
-
-  // Preserve this run's log before the next configuration overwrites it.
-  // Named after the title, the configuration, and the time, because the report
-  // only summarises - the raw log is what settles an argument later.
   {
     SYSTEMTIME st;
     GetLocalTime(&st);
     char keep[MAX_PATH];
-    _snprintf_s(keep, sizeof(keep), _TRUNCATE,
-                "%s\\selftest_%s_%s_%04d_%02d_%02d_%02d_%02d_%02d.txt", dir,
-                t.shortName,
-                passive ? "off" : (nohooks ? "nohooks" : (nodraw ? "nodraw" : "on")),
-                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    if (!CopyFileA(log, keep, FALSE))
-      _snprintf_s(keep, sizeof(keep), _TRUNCATE, "(log copy failed)");
+    _snprintf_s(keep, sizeof(keep),
+                "%s\\selftest_%s_%s_%04d_%02d_%02d_%02d%02d%02d.txt", dir,
+                t.shortName, ModeName(mode), st.wYear, st.wMonth, st.wDay,
+                st.wHour, st.wMinute, st.wSecond);
+    CopyFileA(log, keep, FALSE);
   }
 
-  char mode[64];
-  _snprintf_s(mode, sizeof(mode), _TRUNCATE, "%s%s%s%s%s%s",
-              passive ? "MOD OFF" : "MOD ON", nohooks ? " + nohooks" : "",
-              nodraw ? " + nodraw" : "", canvas ? " + canvas" : "",
-              pose ? " + 6DOF" : "", probe ? " + probe" : "");
+  const bool dllLoaded = Has(text, "AOEII-WXR d3d9 built");
+  const bool device = Has(text, "Direct3DCreate9(sdk");
+  const bool firstFrame = Has(text, "Present: first frame");
+  const bool introSkipped = Has(text, "game moved on");
+  const bool drew = Has(text, "composite: table up") ||
+                    Has(text, "composite: fullscreen up") ||
+                    Has(text, "composite: FLAT up");
+  const bool xrClient = Has(text, "xr: listening");
+  const bool isPassive = Has(text, "PASSIVE mode");
+  const bool hooksDisabled = Has(text, "HOOKS DISABLED by aoe2wxr_nohooks.txt");
+  const bool inputHooks = Has(text, "msg: input IAT hooks=") &&
+                          !Has(text, "msg: input IAT hooks=0");
+  const bool windowed = Has(text, "windowed=1");
+  const int creates = CountOccurrences(text, "CreateDevice:");
+
+  const PoseResult pr = ReadPoseResult(text);
+  const float rollSpan = pr.haveRoll ? (pr.rollMax - pr.rollMin) : 0.0f;
+  // Poses only gate in normal mode. On device, menu-only runs have no
+  // TABLE mode (MODE_VR=0 stops the stream by design) -> reported, not
+  // failed. Desktop: fwd span is the robust signal (roll span aliases
+  // against the 5 s camera heartbeat at short waits).
+  const bool sawTable =
+      Has(text, "mode: TABLE") || Has(text, "composite: table up");
+  bool posesOk = true;
+  const char* poseState = "-";
+  if (mode == Mode::kNormal) {
+    if (g_onDevice) {
+      posesOk = !sawTable || pr.lines >= 1;
+      poseState = sawTable ? (posesOk ? "PASS" : "FAIL") : "SKIP - menu only";
+    } else if (g_waitSeconds >= 20) {
+      posesOk = pr.lines >= 2 && pr.fwdSpan >= 0.03f;
+      poseState = posesOk ? "PASS" : "FAIL";
+    } else {
+      poseState = "short run - reported only";
+    }
+  }
+
+  // Survived = still running at the deadline, OR exited cleanly (our
+  // shutdown line in the log). A user/script click on EXIT during a long
+  // run is not a crash, and counting it as one sends the bisect ladder
+  // chasing ghosts (measured 2026-12-08: AoK click script hit Exit,
+  // clean shutdown, old logic reported CRASHED + false diagnosis).
+  const bool cleanExit = Has(text, "shutdown");
+  const bool survived = alive || cleanExit;
+  bool ok = dllLoaded && device && firstFrame && survived && creates < 10;
+  if (mode == Mode::kPassive) {
+    ok = ok && isPassive && !inputHooks && !xrClient && !drew;
+  } else if (mode == Mode::kNoHooks || mode == Mode::kNoSkip) {
+    ok = ok && hooksDisabled && !isPassive && xrClient && drew;
+  } else {
+    ok = ok && introSkipped && drew && xrClient && inputHooks && posesOk;
+  }
+
+  char why[256] = {0};
+  auto add = [&why](const char* s) { strncat_s(why, sizeof(why), s, _TRUNCATE); };
+  if (!dllLoaded) add(" no-stamp");
+  if (!device) add(" no-device");
+  if (!firstFrame) add(" no-first-frame");
+  if (!survived) add(" crashed-or-exited-early");
+  if (creates >= 10) add(" create-device-recursion");
+  if (mode == Mode::kNormal && !introSkipped) add(" intro-not-skipped");
+  if (mode == Mode::kNormal && !drew) add(" no-draw");
+  if (mode == Mode::kNormal && !xrClient) add(" no-xr-client");
+  if (mode == Mode::kNormal && !inputHooks) add(" no-input-hooks");
+  if ((mode == Mode::kNoHooks || mode == Mode::kNoSkip) && !hooksDisabled)
+    add(" nohooks-ignored");
+  if (mode == Mode::kPassive && !isPassive) add(" not-passive");
+  if (mode == Mode::kPassive && (inputHooks || xrClient || drew))
+    add(" passive-was-not");
+  if (mode == Mode::kNormal && !posesOk) add(" pose-not-reached-or-not-moved");
 
   _snprintf_s(report, cap, _TRUNCATE,
               "%s  [%s]\r\n"
-              "  dll loaded ............ %s\r\n"
-              "  mode as requested ..... %s\r\n"
-              "  device created ........ %s\r\n"
-              "  windowed / fullscreen .. %s\r\n"
-              "  input hooks ........... %s\r\n"
-              "  XrApi client .......... %s\r\n"
-              "  CreateDevice lines .... %d%s\r\n"
-              "  our drawing ........... %s\r\n"
-              "  canvas configured ..... %s\r\n"
-              "  own swap chain ........ %s\r\n"
-              "  chain presented ....... %s\r\n"
-              "  probe window .......... %s\r\n"
-              "  6DOF poses sent ....... %s\r\n"
-              "  camera lines .......... %d\r\n"
-              "  roll span ............. %.0f deg\r\n"
-              "  head moved (fwd) ...... %s\r\n"
-              "  frames presented ...... %s\r\n"
-              "  survived .............. %s\r\n",
-              t.label, mode, "PASS",
-              passive ? (isPassive ? "PASS" : "FAIL EXPECTED PASSIVE")
-                      : (isPassive ? "FAIL (should be active)" : "PASS"),
+              "  dll loaded ..... %s\r\n"
+              "  intro skipped .. %s\r\n"
+              "  device ......... %s (%s)\r\n"
+              "  drawing ........ %s\r\n"
+              "  XrApi client ... %s\r\n"
+              "  input hooks .... %s\r\n"
+              "  poses .......... %s (camera lines %d, roll span %.0f deg, fwd span %.2f)\r\n"
+              "  survived ....... %s\r\n"
+              "  VERDICT: %s%s\r\n",
+              t.label, ModeLabel(mode),
+              dllLoaded ? "PASS" : "FAIL",
+              mode == Mode::kNoSkip ? (introSkipped ? "skipped?!" : "off (expected)")
+                                    : (introSkipped ? "PASS" : "FAIL"),
               device ? "PASS" : "FAIL",
               windowed ? "windowed" : "FULLSCREEN (expected on device)",
+              drew ? "PASS" : "none",
+              xrClient ? "present" : "none",
               inputHooks ? "INSTALLED" : "none",
-              xrClient ? "present" : "none", creates,
-              creates < 10 ? "" : "  <-- RECURSION",
-              drew ? "PASS" : "none", canvasConfigured ? "YES" : "no",
-              chainCreated ? "CREATED" : "none",
-              chainPresented ? "YES" : "no",
-              probe ? (probeWindow ? "CREATED (look in VR)" : "none") : "-",
-              !pose ? "-" : (g_onDevice ? "HMD (live)" : (poseSent ? "PASS" : "NONE")),
-              pr.lines,
-              pr.haveRoll ? rollSpan : 0.0f,
-              !pose ? "-" : (g_onDevice ? (pr.fwdSpan >= 0.02f ? "moving" : "still")
-                                        : (poseMoved ? "PASS" : "NO")),
-              present ? "PASS" : "FAIL",
-              alive ? "PASS" : "CRASHED");
-
-  // Why it failed, in words. Every check above prints a value, but a run can
-  // still be false on a combination the lines do not make obvious - and a
-  // scoreboard of PASS with "8 of 10" is worse than useless.
-  if (!ok) {
-    char why[384] = {0};
-    auto add = [&why](const char* s) { strncat_s(why, sizeof(why), s, _TRUNCATE); };
-    if (!device) add(" no-device");
-    if (!present) add(" no-first-frame");
-    if (!alive) add(" crashed");
-
-    if (creates >= 10) add(" recursion");
-    if (passive && !isPassive) add(" not-passive");
-    if (!passive && isPassive) add(" unexpectedly-passive");
-    if (nohooks && !nohooksApplied) add(" nohooks-ignored");
-    if (!passive && !nohooks && !inputHooks) add(" no-input-hooks");
-    if (!passive && !nohooks && !nodraw && !drew) add(" no-draw");
-    if (!passive && nodraw && drew) add(" drew-when-nodraw");
-    if (sweep && !poseSent) add(" poses-not-sent");
-    if (pose && !poseReached) add(" no-camera-lines (did the HMD move?)");
-    if (probe && !probeWindow) add(" probe-window-missing");
-    if (pose && !poseRolled) add(" roll-not-seen");
-    if (pose && !poseMoved) add(" head-did-not-move-camera");
-    if (passive && (inputHooks || xrClient || drew)) add(" passive-was-not");
-    strncat_s(report, cap, "  VERDICT .............. FAIL:", _TRUNCATE);
-    strncat_s(report, cap, why, _TRUNCATE);
-    strncat_s(report, cap, "\r\n", _TRUNCATE);
-  }
-
-  // Human report, appended AFTER the text above so it survives.
-  if (InterlockedExchange(&g_exitFail, 0)) {
-    strncat_s(report, cap,
-              "  USER REPORTED: could not click EXIT (A+X held)\r\n", _TRUNCATE);
-    ok = false;  // a run the player could not leave is not a pass
-  }
-
+              poseState, pr.lines, rollSpan, pr.fwdSpan,
+              alive ? "PASS" : (cleanExit ? "clean exit" : "FAIL"),
+              ok ? "PASS" : "FAIL", ok ? "" : why);
   return ok;
 }
 
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
-  // Optional arguments, for a scripted desktop run:
-  //   aoe2wxr_selftest.exe 30          seconds per run (default 120)
-  //   aoe2wxr_selftest.exe auto        no dialogs, write the summary to a file
-  // An unattended run still cannot be started on a headset by accident, because
-  // there it is launched from the launcher with no arguments.
-  bool autoRun = false;
-  // QUICK is the default on a headset: both titles, MOD ON only. The four
-  // bisect configurations proved everything they can - AoE2 boots in all of
-  // them and Conquerors' non-passive modes were the failure under test - so a
-  // device run that repeats them costs twelve minutes and answers nothing.
-  bool quickSuite = false;
-  bool quickExplicit = false;  // an argument said which suite to run
-  {
+  // Optional: first numeric token = seconds per run (5..600). Other tokens
+  // ignored (legacy "quick"/"auto" still work). No dialogs, ever.
+  bool haveWait = false;
+  if (cmdLine) {
     char args[256] = {0};
-    if (cmdLine) strncpy_s(args, sizeof(args), cmdLine, _TRUNCATE);
+    strncpy_s(args, sizeof(args), cmdLine, _TRUNCATE);
     char* ctx = NULL;
     for (char* tok = strtok_s(args, " ,", &ctx); tok;
          tok = strtok_s(NULL, " ,", &ctx)) {
-      if (_stricmp(tok, "auto") == 0) autoRun = true;
-      else if (_stricmp(tok, "quick") == 0) {
-        quickSuite = true;
-        quickExplicit = true;
-      } else if (_stricmp(tok, "full") == 0) {
-        quickSuite = false;
-        quickExplicit = true;
-      }
-      else {
-        const int n = atoi(tok);
-        if (n >= 5 && n <= 600) g_waitSeconds = n;
+      const int n = atoi(tok);
+      if (n >= 5 && n <= 600) {
+        g_waitSeconds = n;
+        haveWait = true;
       }
     }
   }
 
-  // Headset: shorter runs, and no synthetic poses - the runtime supplies
-  // real ones. Z:\ exists only on the device.
   CaptureDisplayMode();
-  g_onDevice = GetFileAttributesA("Z:\\\\") != INVALID_FILE_ATTRIBUTES;
-  if (g_onDevice && g_waitSeconds == 120) g_waitSeconds = 60;
-  if (g_onDevice && !quickExplicit) quickSuite = true;
+  g_onDevice = GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES;
+  if (g_onDevice && !haveWait) g_waitSeconds = 60;  // clicks -> skirmish -> TABLE needs the time
 
   GetModuleFileNameA(NULL, g_root, MAX_PATH);
   char* slash = strrchr(g_root, '\\');
   if (slash) *slash = 0;
 
-  // A run that crashed (device reset, killed process, pulled stick) leaves its
-  // markers behind, and they silently change the NEXT run: a leftover
-  // aoe2wxr_nodraw.txt reports "our drawing: none", a leftover nohooks makes MOD
-  // ON look like MOD OFF. Clear them in both title folders before anything is
-  // measured, and say so in the summary - a clean start must be visible.
-  char markerNote[512];
-  markerNote[0] = 0;
+  char note[1024] = {0};
   {
     char dirs[2][MAX_PATH];
-    _snprintf_s(dirs[0], MAX_PATH, _TRUNCATE, "%s", g_root);
-    _snprintf_s(dirs[1], MAX_PATH, _TRUNCATE, "%s\\age2_x1", g_root);
+    _snprintf_s(dirs[0], MAX_PATH, "%s", g_root);
+    _snprintf_s(dirs[1], MAX_PATH, "%s\\age2_x1", g_root);
     for (int d = 0; d < 2; ++d) {
-      char names[512];
-      char settings[512];
-      const int n =
-          aoe2wxr::ClearStaleTestMarkers(dirs[d], names, sizeof(names));
+      char names[512], settings[512], line[256];
+      const int n = aoe2wxr::ClearStaleTestMarkers(dirs[d], names, sizeof(names));
       aoe2wxr::DescribeSettings(dirs[d], settings, sizeof(settings));
-      char line[256];
       if (n > 0)
-        _snprintf_s(line, sizeof(line), _TRUNCATE,
-                    "stale test markers cleared in %s: %s\r\n", dirs[d], names);
+        _snprintf_s(line, sizeof(line),
+                    "stale markers cleared in %s: %s\r\n", dirs[d], names);
       else
-        _snprintf_s(line, sizeof(line), _TRUNCATE,
-                    "no stale test markers in %s\r\n", dirs[d]);
-      strcat_s(markerNote, sizeof(markerNote), line);
+        _snprintf_s(line, sizeof(line), "no stale markers in %s\r\n", dirs[d]);
+      strcat_s(note, sizeof(note), line);
       if (settings[0]) {
-        _snprintf_s(line, sizeof(line), _TRUNCATE,
-                    "settings in force in %s: %s\r\n", dirs[d], settings);
-        strcat_s(markerNote, sizeof(markerNote), line);
+        _snprintf_s(line, sizeof(line), "settings in force in %s: %s\r\n",
+                    dirs[d], settings);
+        strcat_s(note, sizeof(note), line);
       }
     }
-  }
-
-  int answer = IDYES;
-  if (!autoRun) answer = MessageBoxA(
-      NULL,
-      "Warning: this will rapidly test Age of Empires II and (if present)\n"
-      "Age of Empires II: The Conquerors, for WinlatorXR development.\n\n"
-      "On a headset this is ONE run per title (MOD ON, with the 6DOF check);\n"
-      "on a desktop it is five. Each run is left up to two minutes (one on a\n"
-      "headset) - close the game yourself to move on sooner.\n\n"
-      "On a headset the runtime supplies the poses: LOOK AROUND AND ROLL\n"
-      "YOUR HEAD during the first run.\n\n"
-      "Hold A + X on the controller during a run to report that you could\n"
-      "not click EXIT.\n\n"
-      "Continue?",
-      "AOEII-WXR self test", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-  if (answer != IDYES) {
-    MessageBoxA(NULL, "Cancelled - nothing was run.", "AOEII-WXR self test",
-                MB_OK);
-    return 0;
   }
 
   WSADATA wsa;
   WSAStartup(MAKEWORD(2, 2), &wsa);
   WriteVersionFile();
-  HANDLE lis = CreateThread(NULL, 0, ListenerThread, NULL, 0, NULL);
-  if (lis) CloseHandle(lis);
 
-  // The matrix. Order matters: the least invasive first, so the first failure
-  // is the informative one.
-  struct Mode {
-    bool passive, nohooks, nodraw, canvas, pose, probe;
-  };
-  const Mode modes[6] = {
-      {false, false, false, false, true, false},   // 0 MOD ON (+ 6DOF)
-      {false, true, false, false, false, false},   // 1 + nohooks
-      {false, false, true, false, false, false},   // 2 + nodraw
-      {true, false, false, false, false, false},   // 3 MOD OFF
-      {false, false, false, true, false, false},   // 4 + canvas (own chain)
-      {false, false, false, false, false, true},   // 5 + canvas PROBE (magenta)
-  };
-
-  char summary[16384];
-  summary[0] = 0;
-  // What the clean start found, so a stale marker can never be invisible.
-  if (markerNote[0]) strcat_s(summary, sizeof(summary), markerNote);
+  char summary[16384] = {0};
+  strcat_s(summary, sizeof(summary), note);
   int passed = 0, total = 0;
-  bool askedRoll = false;  // the roll question is asked once per suite
-
   for (int i = 0; i < 2; ++i) {
     char exe[MAX_PATH];
     BuildPath(exe, sizeof(exe), g_targets[i].relExe);
     if (!FileExists(exe)) {
-      strcat_s(summary, sizeof(summary),
-               "one title not installed - skipped\r\n\r\n");
+      strcat_s(summary, sizeof(summary), "one title not installed - skipped\r\n\r\n");
       continue;
     }
-    // QUICK: MOD ON for every installed title, then the canvas probe once -
-    // the probe answers a question about the RUNTIME, so one title is enough.
-    int list[8];
-    int n = 0;
-    if (quickSuite) {
-      list[n++] = 0;
-      if (i == 0) list[n++] = 5;
-    } else {
-      for (int m = 0; m < 6; ++m) list[n++] = m;
+    ++total;
+
+    char report[1600];
+    bool installed = true;
+    bool ok = RunOne(g_targets[i], Mode::kNormal, report, sizeof(report),
+                     &installed);
+    strcat_s(summary, sizeof(summary), report);
+    strcat_s(summary, sizeof(summary), "\r\n");
+    if (ok) {
+      ++passed;
+      continue;
     }
 
-    bool firstOk = true;  // did this title's MOD ON run pass?
-    for (int k = 0; k < n; ++k) {
-      const Mode& mode = modes[list[k]];
-      char report[1600];
-      bool ok = RunOne(g_targets[i], mode.passive, mode.nohooks, mode.nodraw,
-                       mode.canvas, mode.pose, mode.probe, report,
-                       sizeof(report));
-      strcat_s(summary, sizeof(summary), report);
+    // Automatic bisect (one variable per step). Failing runs exit early on
+    // process death, so this ladder is cheap when it matters most.
+    strcat_s(summary, sizeof(summary),
+             "MOD ON failed - bisecting (nohooks, then +noskip, then passive)...\r\n\r\n");
+    static const Mode kLadder[3] = {Mode::kNoHooks, Mode::kNoSkip, Mode::kPassive};
+    const char* diagnosis = "boots in NO configuration (incl. passive) - "
+                            "problem is below the mod (container/game files)";
+    for (int k = 0; k < 3; ++k) {
+      char rep[1600];
+      bool inst2 = true;
+      const bool ok2 = RunOne(g_targets[i], kLadder[k], rep, sizeof(rep), &inst2);
+      strcat_s(summary, sizeof(summary), rep);
       strcat_s(summary, sizeof(summary), "\r\n");
-      ++total;
-      if (ok) ++passed;
-      if (list[k] == 0) firstOk = ok;
-
-      // The roll direction is a human judgement - the log says the head rolled,
-      // not whether the table looked level. Ask ONCE, and on "no" flip the sign
-      // and run the same configuration again, so nobody has to edit a file
-      // inside a headset.
-      if (mode.pose && !askedRoll && !autoRun) {
-        askedRoll = true;
-        const int a = MessageBoxA(
-            NULL,
-            "Head roll check.\n\n"
-            "While the table was up, did it stay LEVEL in the room as you\n"
-            "rolled your head?\n\n"
-            "Yes = correct, keep it.\n"
-            "No  = it rolled WITH your head. I will set the roll sign to -1\n"
-            "      and run this configuration again so you can compare.",
-            "AOEII-WXR self test", MB_YESNO | MB_ICONQUESTION);
-
-        char rollDir[MAX_PATH];
-        BuildPath(rollDir, sizeof(rollDir), g_targets[i].relExe);
-        char* rslash = strrchr(rollDir, '\\');
-        if (rslash) *rslash = 0;
-        char rollPath[MAX_PATH];
-        _snprintf_s(rollPath, sizeof(rollPath), _TRUNCATE,
-                    "%s\\aoe2wxr_roll.txt", rollDir);
-        static int rollSignUsed = -1;  // the DLL default, the XOPS value
-        if (a == IDNO) {
-          rollSignUsed = -rollSignUsed;  // toggle, so it works from either side
-          char sb[8];
-          _snprintf_s(sb, sizeof(sb), _TRUNCATE, "%d", rollSignUsed);
-          WriteMarker(rollDir, "aoe2wxr_roll.txt", sb);
-          strcat_s(summary, sizeof(summary),
-                   "ROLL: flipped sign by your answer - re-running\r\n\r\n");
-          char again[1600];
-          ok = RunOne(g_targets[i], mode.passive, mode.nohooks, mode.nodraw,
-                      mode.canvas, mode.pose, mode.probe, again,
-                      sizeof(again));
-          strcat_s(summary, sizeof(summary), again);
-          strcat_s(summary, sizeof(summary), "\r\n");
-          ++total;
-          if (ok) ++passed;
-        } else {
-          DeleteFileA(rollPath);  // default sign, and no stale -1 left behind
-          strcat_s(summary, sizeof(summary),
-                   "ROLL: confirmed correct at the default sign\r\n\r\n");
-        }
+      if (ok2) {
+        char line[256];
+        _snprintf_s(line, sizeof(line),
+                    "DIAGNOSIS: %s boots with %s\r\n\r\n", g_targets[i].label,
+                    ModeLabel(kLadder[k]));
+        strcat_s(summary, sizeof(summary), line);
+        diagnosis = nullptr;
+        break;
       }
     }
-
-    // ADAPTIVE BISECT. On a headset nobody should be copying marker files into
-    // the container: if MOD ON failed, run the two configurations that isolate
-    // the layer, right here, while the owner is already watching. Costs two
-    // extra runs only when something is actually broken.
-    if (quickSuite && !firstOk) {
-      strcat_s(summary, sizeof(summary),
-               "MOD ON failed - bisecting automatically (nohooks, then "
-               "nodraw)\r\n\r\n");
-      for (int b = 1; b <= 2; ++b) {
-        const Mode& mode = modes[b];
-        char report[1600];
-        const bool ok = RunOne(g_targets[i], mode.passive, mode.nohooks,
-                               mode.nodraw, mode.canvas, mode.pose,
-                               mode.probe, report, sizeof(report));
-        strcat_s(summary, sizeof(summary), report);
-        strcat_s(summary, sizeof(summary), "\r\n");
-        ++total;
-        if (ok) ++passed;
-      }
+    if (diagnosis) {
+      char line[320];
+      _snprintf_s(line, sizeof(line), "DIAGNOSIS: %s %s\r\n\r\n",
+                  g_targets[i].label, diagnosis);
+      strcat_s(summary, sizeof(summary), line);
     }
   }
 
-  char message[17000];
-  _snprintf_s(message, sizeof(message), _TRUNCATE,
-              "Self test finished.  %d of %d configurations passed\r\n\r\n%s",
-              passed, total, summary);
-  if (autoRun) {
-    char path[MAX_PATH];
-    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\selftest_summary.txt", g_root);
-    HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-      DWORD n = 0;
-      WriteFile(h, message, (DWORD)strlen(message), &n, NULL);
-      CloseHandle(h);
-    }
-  } else {
-    MessageBoxA(NULL, message, "AOEII-WXR self test", MB_OK);
+  DeleteTransientMarkers(g_root);
+  {
+    char d[MAX_PATH];
+    _snprintf_s(d, sizeof(d), "%s\\age2_x1", g_root);
+    DeleteTransientMarkers(d);
   }
-  return 0;
+
+  char message[18000];
+  _snprintf_s(message, sizeof(message),
+              "AOEII-WXR self test (lean) - %d of %d passed (normal mode)\r\n"
+              "root=%s  per-title wait=%ds  device=%s\r\n\r\n%s",
+              passed, total, g_root, g_waitSeconds,
+              g_onDevice ? "yes" : "no", summary);
+
+  char path[MAX_PATH];
+  _snprintf_s(path, sizeof(path), "%s\\selftest_summary.txt", g_root);
+  HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    DWORD n = 0;
+    WriteFile(h, message, (DWORD)strlen(message), &n, NULL);
+    CloseHandle(h);
+  }
+  OutputDebugStringA(message);
+  return (total > 0 && passed == total) ? 0 : 1;
 }
