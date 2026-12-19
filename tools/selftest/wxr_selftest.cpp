@@ -79,14 +79,18 @@ bool FileExists(const char* p) {
 //   kNormal   everything on (freerun pump on, as in normal play)
 //   kNoHooks  input IAT hooks off
 //   kNoSkip   + skip/EULA threads off (noskip marker)
+//   kNoXr     + XR client off (idle pump only)
+//   kNoPump   + idle pump off (XR client only)
 //   kPassive  logging only (control: no hooks, no XrApi, no draw, no pump)
-enum class Mode { kNormal, kNoHooks, kNoSkip, kPassive };
+enum class Mode { kNormal, kNoHooks, kNoSkip, kNoXr, kNoPump, kPassive };
 
 const char* ModeName(Mode m) {
   switch (m) {
     case Mode::kNormal: return "on";
     case Mode::kNoHooks: return "nohooks";
     case Mode::kNoSkip: return "nohooks+noskip";
+    case Mode::kNoXr: return "nohooks+noskip+noxr";
+    case Mode::kNoPump: return "nohooks+noskip+nopump";
     case Mode::kPassive: return "passive";
   }
   return "?";
@@ -97,6 +101,8 @@ const char* ModeLabel(Mode m) {
     case Mode::kNormal: return "MOD ON";
     case Mode::kNoHooks: return "MOD ON + nohooks";
     case Mode::kNoSkip: return "MOD ON + nohooks + noskip";
+    case Mode::kNoXr: return "MOD ON + nohooks + noskip + noxr";
+    case Mode::kNoPump: return "MOD ON + nohooks + noskip + nopump";
     case Mode::kPassive: return "MOD OFF (passive)";
   }
   return "?";
@@ -251,6 +257,7 @@ void DeleteTransientMarkers(const char* dir) {
       "aoe2wxr_passive.txt", "aoe2wxr_nohooks.txt", "aoe2wxr_nodraw.txt",
       "aoe2wxr_probe.txt",   "aoe2wxr_canvas.txt",  "aoe2wxr_census.txt",
       "aoe2wxr_freerun.txt", "aoe2wxr_noskip.txt",  "aoe2wxr_clicks.txt",
+      "aoe2wxr_noxr.txt",    "aoe2wxr_nopump.txt",
   };
   for (int i = 0; i < (int)(sizeof(kNames) / sizeof(kNames[0])); ++i) {
     char p[MAX_PATH];
@@ -299,8 +306,12 @@ void ApplyMode(const char* dir, Mode m) {
   DeleteTransientMarkers(dir);
   SetMarker(dir, "aoe2wxr_freerun.txt", m != Mode::kPassive);
   SetMarker(dir, "aoe2wxr_nohooks.txt",
-            m == Mode::kNoHooks || m == Mode::kNoSkip);
-  SetMarker(dir, "aoe2wxr_noskip.txt", m == Mode::kNoSkip);
+            m == Mode::kNoHooks || m == Mode::kNoSkip || m == Mode::kNoXr ||
+                m == Mode::kNoPump);
+  SetMarker(dir, "aoe2wxr_noskip.txt",
+            m == Mode::kNoSkip || m == Mode::kNoXr || m == Mode::kNoPump);
+  SetMarker(dir, "aoe2wxr_noxr.txt", m == Mode::kNoXr);
+  SetMarker(dir, "aoe2wxr_nopump.txt", m == Mode::kNoPump);
   SetMarker(dir, "aoe2wxr_passive.txt", m == Mode::kPassive);
 }
 
@@ -309,7 +320,7 @@ void WriteVersionFile() {
   if (GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES)
     strcpy_s(dir, sizeof(dir), "Z:\\tmp\\xr");
   else
-    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%cxrtemp", g_root[0]);
+    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%c:\\xrtemp", g_root[0]);
   CreateDirectoryA(dir, NULL);
   char path[MAX_PATH];
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\version", dir);
@@ -319,6 +330,39 @@ void WriteVersionFile() {
   DWORD n = 0;
   WriteFile(h, "0.5\r\n", 5, &n, NULL);
   CloseHandle(h);
+}
+
+// The mod cannot clean up after a TerminateProcess (DLL_PROCESS_DETACH is not
+// guaranteed under Wine/Box64, and a killed process never runs it). The self
+// test does the same two things itself after every game stop, so Run Tests
+// leaves WinlatorXR flat (MODE_VR=0) and no stale vr/input_version behind:
+//   - send one MODE_VR=0 packet to 7278;
+//   - delete vr and input_version from the handshake dir.
+void CleanupXrSession() {
+  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (s != INVALID_SOCKET) {
+    sockaddr_in to;
+    ZeroMemory(&to, sizeof(to));
+    to.sin_family = AF_INET;
+    to.sin_port = htons(7278);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const char msg[] = "0 0 0 0 90.00 90.00";
+    for (int i = 0; i < 3; ++i) {
+      sendto(s, msg, (int)strlen(msg), 0, (sockaddr*)&to, sizeof(to));
+      Sleep(20);
+    }
+    closesocket(s);
+  }
+  char dir[MAX_PATH];
+  if (GetFileAttributesA("Z:\\") != INVALID_FILE_ATTRIBUTES)
+    strcpy_s(dir, sizeof(dir), "Z:\\tmp\\xr");
+  else
+    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%c:\\xrtemp", g_root[0]);
+  char path[MAX_PATH];
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\vr", dir);
+  DeleteFileA(path);
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\input_version", dir);
+  DeleteFileA(path);
 }
 
 // One run in one configuration. Expectations follow the mode: passive must
@@ -387,6 +431,7 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   Sleep(200);
+  CleanupXrSession();
   RestoreDisplayMode();
   DeleteTransientMarkers(dir);
   Sleep(200);
@@ -456,7 +501,10 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
   bool ok = dllLoaded && device && firstFrame && survived && creates < 10;
   if (mode == Mode::kPassive) {
     ok = ok && isPassive && !inputHooks && !xrClient && !drew;
-  } else if (mode == Mode::kNoHooks || mode == Mode::kNoSkip) {
+  } else if (mode == Mode::kNoXr) {
+    ok = ok && hooksDisabled && !isPassive && !xrClient && drew;
+  } else if (mode == Mode::kNoHooks || mode == Mode::kNoSkip ||
+             mode == Mode::kNoPump) {
     ok = ok && hooksDisabled && !isPassive && xrClient && drew;
   } else {
     ok = ok && introSkipped && drew && xrClient && inputHooks && posesOk;
@@ -473,8 +521,14 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
   if (mode == Mode::kNormal && !drew) add(" no-draw");
   if (mode == Mode::kNormal && !xrClient) add(" no-xr-client");
   if (mode == Mode::kNormal && !inputHooks) add(" no-input-hooks");
-  if ((mode == Mode::kNoHooks || mode == Mode::kNoSkip) && !hooksDisabled)
+  if ((mode == Mode::kNoHooks || mode == Mode::kNoSkip ||
+       mode == Mode::kNoXr || mode == Mode::kNoPump) &&
+      !hooksDisabled)
     add(" nohooks-ignored");
+  if (mode == Mode::kNoXr && xrClient) add(" noxr-ignored");
+  if (mode == Mode::kNoPump) {
+    if (!xrClient) add(" no-xr-client");
+  }
   if (mode == Mode::kPassive && !isPassive) add(" not-passive");
   if (mode == Mode::kPassive && (inputHooks || xrClient || drew))
     add(" passive-was-not");
@@ -493,8 +547,10 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
               "  VERDICT: %s%s\r\n",
               t.label, ModeLabel(mode),
               dllLoaded ? "PASS" : "FAIL",
-              mode == Mode::kNoSkip ? (introSkipped ? "skipped?!" : "off (expected)")
-                                    : (introSkipped ? "PASS" : "FAIL"),
+              (mode == Mode::kNoSkip || mode == Mode::kNoXr ||
+               mode == Mode::kNoPump)
+                  ? (introSkipped ? "skipped?!" : "off (expected)")
+                  : (introSkipped ? "PASS" : "FAIL"),
               device ? "PASS" : "FAIL",
               windowed ? "windowed" : "FULLSCREEN (expected on device)",
               drew ? "PASS" : "none",
@@ -587,11 +643,14 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
     // Automatic bisect (one variable per step). Failing runs exit early on
     // process death, so this ladder is cheap when it matters most.
     strcat_s(summary, sizeof(summary),
-             "MOD ON failed - bisecting (nohooks, then +noskip, then passive)...\r\n\r\n");
-    static const Mode kLadder[3] = {Mode::kNoHooks, Mode::kNoSkip, Mode::kPassive};
+             "MOD ON failed - bisecting (nohooks, then +noskip, then "
+             "+noxr / +nopump, then passive)...\r\n\r\n");
+    static const Mode kLadder[5] = {Mode::kNoHooks, Mode::kNoSkip,
+                                    Mode::kNoXr, Mode::kNoPump,
+                                    Mode::kPassive};
     const char* diagnosis = "boots in NO configuration (incl. passive) - "
                             "problem is below the mod (container/game files)";
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 5; ++k) {
       char rep[1600];
       bool inst2 = true;
       const bool ok2 = RunOne(g_targets[i], kLadder[k], rep, sizeof(rep), &inst2);
@@ -621,6 +680,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
     _snprintf_s(d, sizeof(d), "%s\\age2_x1", g_root);
     DeleteTransientMarkers(d);
   }
+  CleanupXrSession();  // final safety: leave the runtime flat after Run Tests
 
   char message[18000];
   _snprintf_s(message, sizeof(message),

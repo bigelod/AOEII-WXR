@@ -10,6 +10,12 @@ correct and should not be "tidied" later.
 awaiting the owner's verification on device. O6 is a decision to take at
 Stage 6, not a fix.
 
+> **Status 2026-12-17 — historical review.** This reviews the ~500-line
+> 2026-11-20 probe, not today's ~6,100-line `src/` (13 translation units; see
+> `STATE_OF_PLAY.md` §3 for the current shape and reviewed behaviours). O1–O5
+> fixes are in; O1's slot-identity check survives in `d3d9_proxy.cpp`. Read the
+> rest as the first-session record, not as open defects.
+
 Files, as reviewed (before the O1–O5 changes): `src/d3d9_proxy.cpp`,
 `src/log.cpp`, `src/log.h`, `src/d3d9.def`, `build/build.bat`,
 `build/deploy.ps1`. The fixed versions are in the 2026-11-20 build

@@ -36,6 +36,7 @@ namespace {
 #define IDC_STATEBLOCK 1006
 #define IDC_SPOOF 1007
 #define IDC_RUNTESTS 1008
+#define IDC_ROLLPLUS 1009
 #define IDC_STATUS 1100
 
 char g_root[MAX_PATH] = {0};
@@ -44,6 +45,7 @@ HWND g_unmoddedBox = NULL;
 HWND g_verboseBox = NULL;
 HWND g_stateBlockBox = NULL;
 HWND g_spoofBox = NULL;
+HWND g_rollPlusBox = NULL;
 
 struct Target {
   const char* label;
@@ -248,6 +250,62 @@ void EnsureDxwrapperIni(const char* dir) {
   Log("dxwrapper.ini: recreated in %s", dir);
 }
 
+// Table roll sign: composite.dll's default is -1 (XOPS); aoe2wxr_roll.txt
+// whose first byte is '-' gives -1, anything else gives +1. The launcher's
+// checkbox is the on-headset alternative to editing that text file: unchecked
+// removes the marker (code default -1), checked writes "1" (roll +1) in BOTH
+// title folders so Run Tests and either title button use the chosen sign.
+bool IsRollPlusSelected() {
+  return g_rollPlusBox &&
+         SendMessageA(g_rollPlusBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+bool ExistingRollPlus() {
+  char dirs[2][MAX_PATH];
+  _snprintf_s(dirs[0], sizeof(dirs[0]), _TRUNCATE, "%s", g_root);
+  _snprintf_s(dirs[1], sizeof(dirs[1]), _TRUNCATE, "%s\\age2_x1", g_root);
+  for (int i = 0; i < 2; ++i) {
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_roll.txt", dirs[i]);
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) continue;
+    char b[32] = {0};
+    DWORD got = 0;
+    ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+    CloseHandle(h);
+    // Same first-byte rule as src/render/composite.cpp: '-' -> -1, else +1.
+    return b[0] != '-';
+  }
+  return false;  // no marker = code default -1
+}
+
+void ApplyRollSign(bool plus) {
+  char dirs[2][MAX_PATH];
+  _snprintf_s(dirs[0], sizeof(dirs[0]), _TRUNCATE, "%s", g_root);
+  _snprintf_s(dirs[1], sizeof(dirs[1]), _TRUNCATE, "%s\\age2_x1", g_root);
+  for (int i = 0; i < 2; ++i) {
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_roll.txt", dirs[i]);
+    if (plus) {
+      HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (h != INVALID_HANDLE_VALUE) {
+        DWORD n = 0;
+        WriteFile(h, "1\r\n", 3, &n, NULL);
+        CloseHandle(h);
+        Log("roll: +1 (aoe2wxr_roll.txt=1) written in '%s'", dirs[i]);
+      } else {
+        Log("roll: could not write %s err=%lu", path, GetLastError());
+      }
+    } else {
+      const bool removed = DeleteFileA(path) != FALSE;
+      Log("roll: default -1 (marker %s) in '%s'",
+          removed ? "removed" : "absent", dirs[i]);
+    }
+  }
+}
+
 void Launch(int index, HWND wnd) {
   if (index < 0 || index > 1 || !g_targets[index].present) return;
 
@@ -274,6 +332,7 @@ void Launch(int index, HWND wnd) {
 
   const bool unmodded =
       g_unmoddedBox && SendMessageA(g_unmoddedBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  ApplyRollSign(IsRollPlusSelected());
   MoveModFiles(dir, unmodded);
   EnsureDxwrapperIni(dir);
 
@@ -326,10 +385,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       switch (LOWORD(wp)) {
         case IDC_TITLE_AOK: Launch(0, hwnd); return 0;
         case IDC_TITLE_X1: Launch(1, hwnd); return 0;
+        case IDC_ROLLPLUS: {
+          if (HIWORD(wp) == BN_CLICKED) {
+            Log("roll: launcher choice -> %s",
+                IsRollPlusSelected() ? "+1 (alternate)"
+                                     : "-1 (default, XOPS)");
+          }
+          return 0;
+        }
         case IDC_RUNTESTS: {
           // Runs the separate self-test exe. It shows its own warning dialog
           // with No as the default, so this button cannot start a loop by
           // accident either.
+          ApplyRollSign(IsRollPlusSelected());
           char exe[MAX_PATH];
           _snprintf_s(exe, sizeof(exe), _TRUNCATE,
                       "%s\\aoe2wxr_selftest.exe", g_root);
@@ -439,7 +507,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
   wc.lpszClassName = "AOEIIWXRLauncher";
   RegisterClassA(&wc);
 
-  RECT r = {0, 0, 560, 340};
+  RECT r = {0, 0, 560, 396};
   AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
                             WS_MINIMIZEBOX,
                     FALSE);
@@ -480,19 +548,29 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
   g_unmoddedBox = CreateWindowA(
       "BUTTON", "Launch un-modded (no mod, stock game)",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 20, 168, 420, 28,
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 20, 168, 500, 28,
       hwnd, (HMENU)IDC_UNMODDED, inst, NULL);
   SendMessageA(g_unmoddedBox, WM_SETFONT, (WPARAM)font, TRUE);
 
+  g_rollPlusBox = CreateWindowA(
+      "BUTTON", "Table roll: flip sign to +1  (unchecked = default -1)",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 20, 202, 500, 28,
+      hwnd, (HMENU)IDC_ROLLPLUS, inst, NULL);
+  SendMessageA(g_rollPlusBox, WM_SETFONT, (WPARAM)font, TRUE);
+  if (ExistingRollPlus()) SendMessageA(g_rollPlusBox, BM_SETCHECK, BST_CHECKED, 0);
+  Log("roll: launcher checkbox initial=%s (existing marker %s)",
+      IsRollPlusSelected() ? "+1" : "-1",
+      IsRollPlusSelected() ? "present as +1" : "absent or -1");
+
   HWND runTests = CreateWindowA(
       "BUTTON", "Run Tests",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 160, 208, 180, 34,
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 160, 244, 180, 34,
       hwnd, (HMENU)IDC_RUNTESTS, inst, NULL);
   SendMessageA(runTests, WM_SETFONT, (WPARAM)font, TRUE);
 
   HWND quit = CreateWindowA("BUTTON", "Quit",
                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                            20, 208, 120, 34, hwnd, (HMENU)IDC_QUIT, inst,
+                            20, 244, 120, 34, hwnd, (HMENU)IDC_QUIT, inst,
                             NULL);
   SendMessageA(quit, WM_SETFONT, (WPARAM)font, TRUE);
 
@@ -506,7 +584,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     strcpy_s(statusText, sizeof(statusText),
              "Both titles found. Log: aoe2wxr_launcher.log");
 
-  g_status = CreateWindowA("STATIC", statusText, WS_CHILD | WS_VISIBLE, 20, 256,
+  g_status = CreateWindowA("STATIC", statusText, WS_CHILD | WS_VISIBLE, 20, 292,
                            500, 44, hwnd, (HMENU)IDC_STATUS, inst, NULL);
   SendMessageA(g_status, WM_SETFONT, (WPARAM)font, TRUE);
 

@@ -152,7 +152,7 @@ the container ever saw it.
 | Buttons dead | `-verbose` `buttons:`/`clickdbg` lines; check grip gating, then the bindings |
 | Clicks land in the wrong place | `-outlines`, `-dump-frame`, and the `cursor:`/`route` lines |
 | Washed-out image | `-capture-gamma` / `-capture-scale`; the relay's own image is byte-exact |
-| Haptics missing | they are on by default; check the mod sends milliseconds on 7278 |
+| Haptics missing | they are on by default; check the mod sends a non-zero level on 7278 (haptics are amplitude/level, not duration - `XRAPI_V0_4_DESC.md` section 4) |
 | The relay logs nothing | the headset display is asleep: VDXR holds `xrWaitFrame` and the stream pauses |
 
 The tool's own documentation carries the detail; this page only tells you when to

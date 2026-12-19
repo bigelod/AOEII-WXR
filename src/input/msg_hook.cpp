@@ -11,6 +11,8 @@
 namespace wxr {
 namespace {
 
+extern "C" int AeInGame();  // 1 = a match is running, 0 = menu/modal
+
 // ---------------------------------------------------------------- function types
 
 typedef BOOL(WINAPI* PFN_PeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
@@ -65,6 +67,75 @@ bool PulseHeld(int vk) {
   for (int i = 0; i < 8; ++i)
     if (g_pulses[i].vk == k && (LONG)(g_pulses[i].until - now) > 0) return true;
   return false;
+}
+
+// ---------------------------------------------------------------- gameplay key filter
+//
+// Owner, 2026-12-18: during gameplay ignore ENTER, SPACE, X, Y, A, B so the
+// controller's XrAPI face buttons can be used without triggering the game's
+// normal keyboard behaviour for those keys. Menus still receive them (so
+// typing/navigation works outside a match). Filter both the state APIs and the
+// message queue: the game may read keys through either path.
+bool IsGameplayBlockedVk(int vk) {
+  switch (vk & 0xFF) {
+    case VK_RETURN:
+    case VK_SPACE:
+    case 'X': case 'Y': case 'A': case 'B':
+      return true;
+    default:
+      return false;
+  }
+}
+
+int BlockedCharToVk(WPARAM ch) {
+  switch (ch & 0xFFFF) {
+    case '\r': case '\n': return VK_RETURN;
+    case ' ': return VK_SPACE;
+    case 'x': case 'X': return 'X';
+    case 'y': case 'Y': return 'Y';
+    case 'a': case 'A': return 'A';
+    case 'b': case 'B': return 'B';
+    default: return 0;
+  }
+}
+
+void NoteFilteredKey(int vk) {
+  static DWORD lastLog = 0;
+  const DWORD now = GetTickCount();
+  if (now - lastLog > 500) {
+    lastLog = now;
+    Log("key-filter: gameplay ignores vk=0x%02X", vk & 0xFF);
+  }
+}
+
+bool GameplayKeyBlocked(int vk) {
+  return IsGameplayBlockedVk(vk) && AeInGame() != 0;
+}
+
+bool MsgIsBlocked(MSG* m) {
+  if (!m) return false;
+  switch (m->message) {
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+      if (GameplayKeyBlocked((int)m->wParam)) {
+        NoteFilteredKey((int)m->wParam);
+        return true;
+      }
+      return false;
+    case WM_CHAR:
+    case WM_SYSCHAR: {
+      const int vk = BlockedCharToVk(m->wParam);
+      if (vk != 0 && GameplayKeyBlocked(vk)) {
+        NoteFilteredKey(vk);
+        return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
 }
 
 // ---------------------------------------------------------------- logging
@@ -173,20 +244,38 @@ void NotePoll(const char* api, int vk, SHORT state) {
 BOOL WINAPI Hooked_PeekMessageA(LPMSG msg, HWND wnd, UINT min, UINT max,
                                 UINT remove) {
   if (!g_realPeek) return FALSE;
-  const BOOL got = g_realPeek(msg, wnd, min, max, remove);
-  if (got) NoteMsg(msg, "peek");
-  return got;
+  for (;;) {
+    const BOOL got = g_realPeek(msg, wnd, min, max, remove);
+    if (!got) return got;
+    if (!MsgIsBlocked(msg)) {
+      NoteMsg(msg, "peek");
+      return got;
+    }
+    // Blocked gameplay key: consume it and fetch the next message when the
+    // caller asked to remove. PM_NOREMOVE gets FALSE rather than exposing it;
+    // the game's pump always uses PM_REMOVE.
+    if ((remove & PM_REMOVE) == 0) return FALSE;
+  }
 }
 
 BOOL WINAPI Hooked_GetMessageA(LPMSG msg, HWND wnd, UINT min, UINT max) {
   if (!g_realGet) return (BOOL)-1;
-  const BOOL got = g_realGet(msg, wnd, min, max);
-  if (got == TRUE) NoteMsg(msg, "get");
-  return got;
+  for (;;) {
+    const BOOL got = g_realGet(msg, wnd, min, max);
+    if (got == -1 || got == 0) return got;
+    if (!MsgIsBlocked(msg)) {
+      NoteMsg(msg, "get");
+      return got;
+    }
+  }
 }
 
 SHORT WINAPI Hooked_GetKeyState(int vk) {
   const SHORT r = g_realGetKeyState ? g_realGetKeyState(vk) : 0;
+  if (GameplayKeyBlocked(vk)) {
+    if (r & 0x8000) NoteFilteredKey(vk);
+    return 0;
+  }
   NotePoll("GetKeyState", vk, r);
   if (PulseHeld(vk)) return (SHORT)(r | 0x8000);
   return r;
@@ -194,6 +283,10 @@ SHORT WINAPI Hooked_GetKeyState(int vk) {
 
 SHORT WINAPI Hooked_GetAsyncKeyState(int vk) {
   const SHORT r = g_realGetAsyncKeyState ? g_realGetAsyncKeyState(vk) : 0;
+  if (GameplayKeyBlocked(vk)) {
+    if (r & 0x8000) NoteFilteredKey(vk);
+    return 0;
+  }
   NotePoll("GetAsyncKeyState", vk, r);
   if (PulseHeld(vk)) return (SHORT)(r | 0x8000);
   return r;
@@ -207,6 +300,15 @@ BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
   // FALSE, and the game would otherwise read an empty array.
   bool injected = false;
   if (out) {
+    if (AeInGame() != 0) {
+      static const int kBlockedKeys[] = {VK_RETURN, VK_SPACE, 'X',
+                                         'Y',       'A',        'B'};
+      for (int i = 0; i < (int)(sizeof(kBlockedKeys) / sizeof(int)); ++i) {
+        const int k = kBlockedKeys[i] & 0xFF;
+        if (out[k] & 0x80) NoteFilteredKey(k);
+        out[k] = 0;
+      }
+    }
     for (int i = 0; i < 8; ++i) {
       if (PulseHeld(g_pulses[i].vk)) {
         out[g_pulses[i].vk & 0xFF] = 0x80;

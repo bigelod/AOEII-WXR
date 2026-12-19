@@ -1,87 +1,49 @@
-# Questions for the owner
+# Questions and settled answers
 
-**All answered 2026-11-29.** Kept as the record of what was asked and what came
-back; new questions go at the bottom.
+**Refreshed 2026-12-17.** Historical Q&A from 2026-11-29/30 was answered by
+the owner and is in `DECISIONS.md`; the remaining open owner items are in
+`QUESTIONS_FOR_OWNER.md`. This page records the settled technical answers
+that new sessions would otherwise re-ask.
 
-| # | Asked | Answer |
-|---|---|---|
-| 1 | Image still correct after 6a/6b? | **Yes** - no flicker, table right way up, corner clean, frame rate great |
-| 2 | Table where a table should be? | **Yes**, and the in-game cursor stays locked to it |
-| 3 | Top-left corner clean for the sync pixel? | **Yes** |
-| 4 | Frame rate drop? | **No** - "seemed great" |
-| 5 | F8 as the debug probe key? | **Yes** |
-| 6 | Auto-accept the EULA? | **Yes** - the mod already runs in a sandboxed Windows container, and a laser on a tiny dialog is not a real interaction. Not implemented yet |
-| 7 | Base game: dig or park? | **Park** until the expansion is doing more |
-| 8 | Expose table constants? | **Yes**, text file now, in-game VR menu later. **Done** (`aoe2wxr_table.txt`) |
-| 9 | What counts as "the table works"? | Table in 3D is enough to move on; **pointer next**, so the 3-D laser maths can be worked on |
+## Stack / environment
 
-## Open questions
+| Question | Settled answer |
+|---|---|
+| Device renderer/wrapper? | Dd7to9 (DxWrapper 1.7), exclusive fullscreen; container 1280×1024 since 2026-12-08; game's max stock mode 1280×1024 |
+| Desktop test renderer? | cnc-ddraw 7.1.0.0 `renderer=direct3d9`, `nonexclusive=true`; `d3d9_real.dll` = Microsoft `d3d9_real_pc.dll` on 2026 PC (DXVK-on-desktop fails for unrelated reasons) |
+| Relay canonical build? | `D:\Daven Bigelow\Documents\GitHub\VD2XrAPI05\Release\VD2XrAPI05.exe` `B9EBEA61…CEC11C1`; in-repo PreAlpha snapshot is stale |
+| Why did `age2_x1` die on device at ~2.1 s? | Active-mode init before `Direct3DCreate9`; bisect showed passive boots, hooks/skip threads exonerated, pump deferral not enough; latest fix `XrInitAsync()` on detached thread (build `CEDDA783…`) — **device retest pending** |
+| Why did `empires2.exe` fail at startup before? | Specific to old install/config, not the exe; fresh test copy works with the mod; desktop parity passed; Quest test pending |
+| What resolution should matches use? | 1280×1024 on device (and PC test copy mirrored); 800–1279 sustained presenting detection covers configured smaller matches |
+| Why is sync 0 when nothing happens? | `MODE_VR=0` in menus stops pose stream; sync echoes real `HMD_SYNC` only, never synthesised. `SendFirstFrame` + correct TABLE detection make packets flow once TABLE engages |
 
-1. **Does the crosshair land where you point?** With the tester/headset, the
-   yellow square should sit under the ray, and (on the desktop) the game cursor
-   should follow it.
-2. **Right-or-left wrist:** is the default owning hand right until a grip or
-   trigger says otherwise? Currently right wins if both are held.
-3. **Grip move/zoom axes:** which axes feel natural for the "move the table"
-   gesture - horizontal plane only, or full X/Y/Z?
+## Input / pointer
 
-## Visual — needs your eyes
+| Question | Settled answer |
+|---|---|
+| How do clicks reach the game? | Match: InputAPI `M,` comma-booleans on 7728 (latching; now also release). Menus/movies: posted `WM_LBUTTON*`/`WM_KEYDOWN`. |
+| How do keys reach the game? | Posted messages (`KeyTap`) + `GetKeyboardState` pulse (`KeyPulse`). InputAPI `K,` is ignored by this game. |
+| How does the pointer read the mouse? | It does not — owner ruled read channel unnecessary. Pointer only writes (`SetCursorPos`, buttons). `GetCursorPos` called 0×. |
+| When is drag allowed? | Ground-only. Sprite press is click-only; a ground drag follows the ground projection until release, clamped at borders even mid-drag. |
+| Double-click? | Same hand within 700 ms and 32 px reuses first click pixel (slop bound); game detects timing. |
+| Concurrent presses? | One hand clicks at a time; refusing press latched off until physical release; owning hand stays pointer hand for press duration. |
+| Pointer press logic tested? | Yes — automated synthetic PC suite `tools\pc_test\run_pc_matrix.ps1` passed 2026-12-18: pointer 64/64 both titles (65/65 transform), menu 11/11 both, relay `-selftest` PASS; includes FOV + key filter. |
+| Active-hand switch first press? | Fixed 2026-12-17 (`UpdateRayHit` before `UpdatePress` in `PointerUpdate`); first left-trigger press now lands on left-hand aim, asserted by `tools\pc_test` (64/64 both titles on `17E927DF…`). |
+| Left menu button? | In-game main menu (not ESC); implemented 2026-12-17 as `VK_F10` KeyTap + KeyPulse, tested. |
+| EULA auto-accept? | Implemented in `intro_skip.cpp` (`EulaThread`, accepts License/Licence dialog via Accept button; log `eula: accepted automatically`). |
+| Stick click? | Right stick click tap `.` (idle villager), hold ≥400 ms `H` (Town Center). |
+| Cursor edge scroll? | Unconditional scroll block: 8 px margin + `ClipCursor` while game foreground; released when not foreground. |
+| Left menu button? | In-game main menu (not ESC); implemented 2026-12-17 as F10, tested. |
 
-1. **After Stage 6a, does the game still look exactly as it did?** The frame is
-   now copied into our own texture and drawn back full-screen
-   (`src/render/composite.cpp`). If it looks identical, the machinery is sound
-   and Stage 6b can move the quad into space. If it flickers, is black, or looks
-   stretched, the fault is in the composite and not in any camera maths — and I
-   want to know before building on it.
+## Rendering / table / census
 
-2. **Can you see the sync pixel?** It is 10×10 at the very top-left, red only,
-   with the id coming from the packet (0–255, so usually very dark). At low ids
-   it is near-black on purpose — "nothing to see" is the expected result. What I
-   need to know is whether the corner is clean enough to hold it: no chrome, no
-   letterbox, nothing else drawn there.
-
-## Frame rate
-
-3. **Does the menu feel slower than before?** I now capture a D3D state block
-   every frame to restore the device after drawing. The log shows ~14 fps at the
-   menu in one run and ~4 fps in an earlier one, so the menu rate is not a
-   reliable signal. In game it was a steady ~60 fps before this change. If it
-   has dropped in game, I will replace the state block with an explicit restore
-   of only the states we touch.
-
-## Behaviour
-
-4. **Is F8 acceptable as the debug probe key?** It is what triggers the mouse
-   square now. ESC was the original choice and it deselects in AoE2, which is
-   fine to know but useless as a trigger.
-
-5. **Do you want the EULA accepted automatically?** I can, but I do not think
-   the mod should: it is a licence agreement, it is not ours to accept, and it
-   only affects a dev machine. Currently it is accepted by hand and the base
-   game is parked. Say if you disagree.
-
-## Direction
-
-6. **Base game: keep digging or leave it parked?** It fails after startup with a
-   DirectDraw message in every configuration tried, `age2_x1` works in the same
-   install, and I have run out of cheap experiments that do not need a debugger.
-   My suggestion is to leave it until the tabletop works, then come back.
-
-7. **Next milestone after this:** Stage 6b (the real tabletop — texture on a
-   quad, in metres, with the head pose driving a camera) or Stage 5 verification
-   first? They are now independent: 6a already proves the copy-and-draw path.
-
-## Added after 6b was built
-
-8. **Does the table appear, and is it where a table should be?** With a pose,
-   the frame is now on a 1.6 × 1.2 m quad at 0.75 m height, 0.35 m in front of
-   you, inside a 90° view. If it is missing, too low, too far, upside down or
-   mirrored, say which — each maps to a different constant
-   (`kEyeHeight`, `kTableY`, `kTableNear`, the two basis flips) and I would
-   rather change the named constant than tune blindly.
-   `aoe2wxr_fullscreen.txt` in the game folder forces the old full-screen view
-   if you need the game back immediately.
-
-9. **If the table looks right but the game is slower in game**, tell me the
-   container/desktop fps rather than a guess: 60 fps before this change would
-   make the `D3DSBT_ALL` state block the first suspect.
+| Question | Settled answer |
+|---|---|
+| Can we get 1400×1400 canvas? | Closed by owner 2026-12-08: container is 1280×1024 = game's max; own-window 1400×1400 probe parked |
+| Is there a per-sprite blit at D3D9 layer? | No — S2 census verdict WHOLE-FRAME: exactly 1 `DrawPrimitiveUP` quad (2 prims)/frame, 0 sprite-rect updates across expansion and base runs. Route C dead at presentation layer; Routes A/B remain. |
+| Is the sprite blit in `draw_frame_3d_square_front/back`? | No — those draw only square outline via GDI lines. Projection helper `0x5858A0`/`sub_4824C0` is world→screen, not blit. Sprite core 13-arg: `age2_x1` `sub_5589E0`, `empires2` `sub_4A7AC0`. Next target: `scr_game::draw` phases. |
+| Table transform? | `table_x/z/yaw/scale` in `aoe2wxr_table.txt`, identity defaults, yaw only (no tilt), shared `TableToLocal/ToWorld`; maths harness PASS; visual relay check owed. |
+| Table eye height? | 1.50 m shipped. |
+| State block? | Opt-in `aoe2wxr_stateblock.txt` after `bool = -1` C14 incident; default off. |
+| How to read logs on device? | Per-line flush, stamp on line 1; markers beside exe, settings reported not deleted; logs beside exe. |
+| Why no screenshot evidence? | `CopyFromScreen`/`PrintWindow` black for game content; our own draw shows. Owner eyes + log are instruments. |

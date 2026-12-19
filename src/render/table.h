@@ -8,7 +8,7 @@
 //                         HEAD-CENTRED, so there is no floor in the data)
 //     table_y=0.75        table surface height (the transform's Y position)
 //     table_w=1.60        across, +/- half (before scale)
-//     table_near=0.35     nearest edge, metres in front of the player
+//     table_near=0.55     nearest edge, metres in front of the player
 //     table_d=1.20        depth, away from the player (before scale)
 //     fov_y=90            vertical field of view, degrees
 //     table_x=0.00        transform: centre offset X, metres (signed)

@@ -7,6 +7,10 @@ and `git log` do not carry.
 Entries record the sha256 of the `d3d9.dll` that was built, because the
 freshness guard proves *which* binary was deployed but not that it is this one.
 
+**Current status is `STATE_OF_PLAY.md` (refreshed 2026-12-17); next work is
+`NEXT_STEPS.md`. Entries below 2026-12-03 are the first session's history;
+the 2026-12-17 entry at the end records the refresh and the TinselAlpha intake.**
+
 ---
 
 ## 2026-11-20 — Notes folder, and the hardening build (Step 1)
@@ -1135,3 +1139,448 @@ title, MOD ON with the 6DOF check, ~2 minutes) and **FULL on a desktop**, with
 Two harness fixes came with it: the pump's startup gate dropped from 10 s to 8 s
 so a short run has time to show a heartbeat, and a run under 20 s REPORTS the
 camera metrics instead of failing them.
+
+---
+
+## 2026-12-17 — Notes refresh: intake of TinselAlpha + general_wxr; no code changed
+
+**Context.** Owner welcomed this session, asked me to read the work of OpenCode
+Tinsel Alpha first and then the `general_wxr` docs, and to update my own notes
+in `Docs/OpenCode/DeepSeek41Flash` — noting these can be out of date and
+overwritten with the newest information. Other OpenCode sub-folders (including
+TinselAlpha), `Docs/MetaAI/` and `Docs/ClaudeCode/` are archival only and are
+not to be edited.
+
+**Read.**
+- `Docs/OpenCode/TinselAlpha/`: `README`, `STATE_OF_PLAY`, `DIVERGENCES`
+  (T1–T10), `NEXT_STEPS`, `WORKLOG` (695 lines, through the late 2026-12-08
+  device-debug/lean-selftest work).
+- `Docs/general_wxr/`: all 12 files in full (`CLAUDE.md`, `README`,
+  `XRAPI_V0_4_DESC`, `TIPS`, `FIRST_STEPS`, `TOOLS`, `VD2XRAPI05`,
+  `DEVELOPMENT_ADVICE`, `PC_INPUT`, `WINLATORXR_DESC`, `XRAPI_UPGRADE`,
+  `PROJECT_PLAN`).
+- Tree at HEAD `8ebba49` (2026-12-08 00:51, “Further progress on AoE2 WXR”),
+  working tree clean. Re-read current `src/` behaviour at key seams (mode
+  detection, census hooks, `XrInitAsync`/`SendFirstFrame`, pointer press
+  machine, table transform) and `tools/selftest` / `clear_markers.h`.
+
+**Verified by measurement on disk (2026-12-17).**
+- `build\out\d3d9.dll` = `Release\Deployables\d3d9.dll` =
+  `Release\Deployables\age2_x1\d3d9.dll` = 215,040 bytes, sha256
+  `CEDDA7836F8D0413ACCA7A20725391D4BE9D2B509FEE2E59C0F28F13D79C02E7`
+  (2026-12-08 00:46) — matches the `XrInitAsync` build.
+- `Release\Deployables\aoe2wxr_selftest.exe` = 153,088 bytes, sha256
+  `BD189E7087851A6563E990E6D1D028F0D9062D2DDCD8AB71DC399348E33514F8`
+  (2026-12-08 00:31); launcher `22F5DFAD…A902CA`; table config `AFA38175…`.
+- Owner staging copy (checked read-only): same d3d9 `CEDDA783…` in both
+  slots, same selftest `BD189E70…`, and `aoe2wxr_roll.txt = 1` in both slots.
+- External relay release at `D:\…\VD2XrAPI05\Release\VD2XrAPI05.exe` = 621,568
+  bytes, sha256 `B9EBEA61101BED2BFD37B7ECBA06F1761831827E1A69AA3C755F305C4CEC11C1`;
+  in-repo `tools\VD2XrAPI05_PreAlpha\Release\VD2XrAPI05.exe` = stale 2026-12-02
+  `463999D0…592419`.
+
+**Discrepancies found in the archival notes (not edited there; corrected here).**
+- TinselAlpha `WORKLOG.md` final paragraph names `6F09588A…` d3d9 and
+  `6C1374B6…` selftest as staged; actual build/staging/repo is `CEDDA783…` +
+  `BD189E70…`. Treat the tree/hashes as authoritative.
+- TinselAlpha `STATE_OF_PLAY.md` and `NEXT_STEPS.md` were last edited before
+  the late-night 2026-12-08 device fixes (deferred pump, `SendFirstFrame`,
+  sustained-800 detection, `XrInitAsync`, lean selftest); they present the
+  device-run plan as still owed and omit the Conquerors diagnosis chain. This
+  folder's `STATE_OF_PLAY.md` §5 has the full timeline.
+- Selftest device default wait is 60 s in code (45 s desktop), not the 30 s
+  mentioned earlier; code comment/values checked.
+- Found one stale phrase in live `general_wxr/DEVELOPMENT_ADVICE.MD`:
+  “check the mod sends milliseconds on 7278” contradicts `XRAPI_V0_4_DESC.md`
+  §4 (haptics are amplitude/level, not duration). Corrected that line to say
+  non-zero level on 7278 and cite §4, per `general_wxr/CLAUDE.md` (“fix the
+  file”). No other general_wxr change made.
+
+**Wrote / rewrote in this folder.**
+- `README.md` — current role, authority order (owner > general_wxr > code/logs
+  > archival), map, one-paragraph truth for 2026-12-17.
+- `STANDING_ORDERS.md` — archival set now includes TinselAlpha; targets and
+  stack facts (both titles, device 1280×1024, relay external); hard rules
+  unchanged plus no synthetic sync pixel.
+- `STATE_OF_PLAY.md` — full rewrite: artefacts/hashes, desktop/device stack,
+  corrected milestone table, code shape (~6,100 lines, 13 TUs), input channels
+  and owner spec status, 2026-12-07/08 evidence timeline, unproven list,
+  condensed divergences T1–T10.
+- `NEXT_STEPS.md` — full rewrite: immediate Conquerors device retest of
+  `CEDDA783…` + roll A/B + 2D flash watch + Checkpoint 6; relay verification
+  of pointer/table transform; build order (slice B menu/grips, trigger/grip
+  semantics, surface hit-testing, radials, hands, HUD, billboards Routes A/B
+  with mapped anchors, EULA, base-game device test); owner decisions.
+- `DECISIONS.md` — consolidated owner decisions through 2026-12-08, newest
+  superseding older (1280×1024 replaces 1400×1400; ground-only drag; one hand
+  at a time; roll A/B; no synthetic sync).
+- `CORRECTIONS.md` / `CODE_REVIEW.md` — historical evidence kept, status
+  banner added; `NEXT_STEPS_TOOLING.MD` rewritten to the canonical external
+  relay location + current reference + what the 2026-12-07/08 pass added about
+  the relay (presentation/stereo, input rules, reusable external-repo code
+  survey anchors, pitfalls); `QUESTIONS.md` and `QUESTIONS_FOR_OWNER.md`
+  refreshed to current settled/open items.
+- This entry appended.
+
+**Cost.** One read/verification pass. No source changed, no builds run, no
+deploy. One one-line doc fix in live `general_wxr/DEVELOPMENT_ADVICE.MD`.
+
+**Unproven / owed (unchanged by a notes pass).** Device retest of
+`XrInitAsync` on `age2_x1`; roll sign A/B; 2D flash; sync-pixel device check
+with real packets; relay interactive verification of press logic; table
+transform visual check; base `empires2` on Quest; billboards Route A/B.
+
+---
+
+## 2026-12-17 (later) — Reordered plan to PC-relay-first; no code changed
+
+**Owner direction.** “Now that we know we have a way to test on PC more
+properly, update any docs you need … then list next steps.” The PC relay
+(`VD2XrAPI05`) is the proper development/test loop; headset runs are the
+acceptance gate and the home of device-only questions.
+
+**Changed (docs only).**
+- `NEXT_STEPS.md` reordered:
+  - §0 concrete PC-relay loop (canonical external release, `run.cmd -log`,
+    `-game-window` needed for real capture/stereo, `-low-cpu`, no UDP Tester
+    simultaneously, desktop renderer copy, 1280×1024 PC test copy, what relay
+    cannot answer);
+  - §1 verify existing build on relay first: boot/connect smoke, interactive
+    pointer press logic (click/drag/dead-zone/double-click/one-hand lock/
+    release semantics/channel choice), table transform visual + pointer
+    agreement, roll/horizon sanity, base-game desktop parity;
+  - §2 feature build order (slice B menu + grips first; trigger/grip selection
+    semantics; surface hit testing; radials; hands; HUD; billboards Routes A/B
+    with anchors; EULA; base Quest);
+  - §3 device acceptance gate (Conquerors `XrInitAsync` retest, roll A/B, 2D
+    flash, sync-pixel check, Checkpoint 6 comfort);
+  - §4 owner decisions; §5 discipline.
+- `NEXT_STEPS_TOOLING.MD` expanded with what the 2026-12-07/08 pass added
+  about the relay (presentation/stereo capture conditions, input rules,
+  external-repo reusable code survey anchors, pitfalls).
+- `WORKLOG.md` this entry.
+- Other status pages (`STATE_OF_PLAY.md`, `DECISIONS.md`, etc.) needed no
+  factual change on re-read.
+
+**Cost.** One pass. No source, no build, no deploy. **Next action for the
+owner:** a relay session to run §1 against the PC test copy (owner in the
+headset via Virtual Desktop + VDXR), starting with boot/TABLE and pointer
+press logic.
+
+---
+
+## 2026-12-17 (overnight) — PC test helper built and run; no mod source changed
+
+**Owner direction.** “Work on a test helper so you can automate some of the PC
+testing where possible”, allowed to work overnight while the owner sleeps.
+
+**Built in `tools/pc_test/` (new, committed candidate, no source changes):**
+
+- `xr_synth.cs` — C# helper loaded by PowerShell `Add-Type`:
+  - synthetic XrApi 0.5 stream to `127.0.0.1:7872` at 100 Hz (29 floats +
+    21-char button string + META; frame id increments; quaternions normalised)
+  - binds `7278` to capture the mod's `MODE_VR/MODE_3D/FOV` packets and `7728`
+    to capture InputAPI `M,`/`K,` wire messages
+  - independent mirror of the table geometry (`TableToLocal/ToWorld`) to aim a
+    hand ray at a requested game pixel — used to verify the mod's pointer math
+  - Windows display mode capture/restore (`PcDisplay`) around each run
+- `pc_test.ps1` — fresh-hash check vs `build\out\d3d9.dll`; external relay
+  `-selftest` preflight; refuses to run while `VD2XrAPI05` is active; WMI game
+  launch; backups/restores transient markers, `aoe2wxr_clicks.txt` and
+  `aoe2wxr_table.txt`; copies the mod log; writes a per-run report to `-OutDir`.
+  - `-Scenario pointer` (auto-skirmish click script, waits for `mode: TABLE`):
+    62 checks (63 with transform): build stamp, XrApi listen/first-frame/first
+    packet, table geometry/transform reported (table + composite), outbound
+    `MODE_VR=1`/`MODE_VR=0` wire packets, left/right InputAPI press+release
+    wire strings, pixel-aim accuracy, press-pixel commit, 5 mm jitter not
+    dragging, 8 cm ground drag with release following ground, border clamps
+    `(8,8)` / `(w-9,h-9)`, double-click reuse within 300 ms aimed 10 px off,
+    one-hand-at-a-time refusal + latch + re-arm, right-stick tap `H` vs hold,
+    left-hand ray/trigger after activating left hand, no InputAPI failures.
+  - `-Scenario menu` (no click script; idle pump at title menu): 11 checks for
+    idle present, aim, posted `WM_LBUTTONDOWN/UP` + `via POSTED` channel,
+    outbound `MODE_VR=0` and no InputAPI traffic.
+  - `-TableYaw/-TableScale/-TableX/-TableZ` temporarily writes and restores
+    `aoe2wxr_table.txt`; transform run verifies rotated/scaled pointer aim.
+- `run_pc_matrix.ps1` — overnight matrix: pointer x1 + aok, menu x1 + aok,
+  transform x1; writes aggregate report.
+- `README.md` — usage, coverage, requirements, known observation.
+
+**Verified on the PC test copy (d3d9 `CEDDA783…`, all runs zero failures):**
+- `pointer-x1` 62/62 PASS (1280×1024)
+- `pointer-aok` 62/62 PASS (1920×1080 on the desktop copy)
+- `menu-x1` 11/11 PASS, `menu-aok` 11/11 PASS
+- `transform-x1` (yaw 35°, scale 1.15, x 0.10, z −0.05) 63/63 PASS
+- external relay `-selftest` PASS each run
+- all five runs: cleanup verified (no game process, no leftover markers, x1
+  table config byte-identical restored, root table file absent as before).
+
+**Finding from the helper (not fixed; owner decision/spec):**
+- First press that switches active hand uses the **previous active hand's last
+  hit pixel**. In `PointerUpdate`, `UpdatePress` runs before the ray/hit update;
+  with active right and left trigger pressed, the press frame uses right-hand
+  `g_hit` (`pointer: LEFT down ... pixel=(576,563)`), while the same frame's hit
+  becomes left hand `(384,512)`. The click commits at the old press pixel.
+  Subsequent left-hand presses are correct (left hand is active). Recorded in
+  `NEXT_STEPS.md`, `QUESTIONS_FOR_OWNER.md`, and a comment in `pc_test.ps1`;
+  not asserted as a pass/fail check because the desired semantics are the
+  owner's call.
+- Pointer press logic (armed click/drag, 5 mm jitter, 8 cm ground drag,
+  double-click reuse, border clamps, one-hand lock latch, stick click, InputAPI
+  press+release wire, left-hand ray after activation) is now **verified on
+  the PC** synthetically; still worth a relay session for real hands/visual
+  and a device pass for the actual runtime.
+
+**Cost.** New tool files only; no changes to `src/`, `build\out`, or the PC
+test copy DLLs. Overnight runtime ~4 minutes (5 runs). Reports/logs in the
+temp `-OutDir` used for the runs, not committed.
+
+---
+
+## 2026-12-17 (later still) — Pointer hand-switch ordering fix + left menu → F10
+
+**Owner direction.** “Continue developing and I’ll review in the morning.”
+
+**Changed (`src/input/pointer.cpp` only):**
+
+1. **Active-hand switch first press fixed.** Extracted the ray/hit computation
+   into `UpdateRayHit(active, st)` and call it **before** `UpdatePress` in
+   `PointerUpdate`, after the active-hand selection. A press on the frame a
+   trigger switches the active hand now uses the new hand's fresh hit (left
+   trigger from right-active lands on the left-hand ray pixel), while the
+   helper's early returns no longer skip releases or stick clicks when the ray
+   misses. This resolves the finding the 2026-12-17 helper recorded and
+   tightens `tools\pc_test\pc_test.ps1` to assert the first-press left-hand aim
+   directly.
+2. **Left menu button (index 1) → F10 (in-game main menu).** Owner decision
+   2026-11-30 remapped it to the main menu rather than ESC; F10 is AoE2's
+   main-menu key (measured 2026-12-01). Press edge posts `VK_F10` (`KeyTap`)
+   and pulses `GetKeyboardState` (`KeyPulse`) like the stick hotkeys; logs
+   `input: left menu button -> F10 (main menu)` after the `keytap:` line.
+   `pc_test.ps1` presses button 1 last (F10 opens the game menu and ends TABLE
+   presenting) and asserts both log lines.
+
+**Built.** `build\build.bat` clean `/W4`: `build\out\d3d9.dll`, 215,552 bytes,
+sha256 `0ACF010264759B533DBCDA4976A673E39F99F259DAF1C1E8AB6EB79002218B54`.
+Deployed to PC test copy root/age2_x1, `Release\Deployables` root/age2_x1 and
+`E:\tmp\AOE2` staging root/age2_x1 (all hashes match). Earlier intermediate
+pointer-order-only build was `A2D2317144AA0AC2EAB44CAFF2F421214140C0F655A132318259BA1F4BDCCAAD`
+(60/60 pointer x1 PASS) before F10 was added.
+
+**Verified by `tools\pc_test\run_pc_matrix.ps1` on `0ACF0102…` (0 failed
+runs):** pointer x1 **62/62**, pointer aok **62/62**, menu x1 **11/11**, menu
+aok **11/11**, transform x1 **63/63**, relay `-selftest` PASS each run. New
+check `left trigger uses left-hand aim on first press` PASS on both titles;
+`left menu button -> F10` + `keytap: posted key vk=0x79` PASS on both titles.
+Cleanup verified after the matrix (no game process, markers removed, table
+config restored).
+
+**Also corrected in notes:** EULA auto-accept was already implemented in
+`src/input/intro_skip.cpp` (`EulaThread` accepts a dialog whose title contains
+License/Licence by clicking its `Accept` button; seen in PC logs as
+`eula: accepted automatically (button 'Accept')`). Older TinselAlpha/DeepSeek
+notes said “not implemented” — that was stale and is corrected in
+`STATE_OF_PLAY.md`, `DECISIONS.md` and `README.md`. Remaining EULA question is
+only whether other modal dialogs should also auto-dismiss.
+
+**Not done / owner review:** nothing here has been on the Quest 3 yet; the
+heading/pointer ordering matches `A2D23171…` + F10 addition, to verify on
+hardware. Slice B (menu + grips) not started — menu opener/grip semantics
+still await owner confirmation. Device acceptance gate unchanged.
+
+---
+
+## 2026-12-18 — Launcher roll-sign checkbox (no text files on the headset)
+
+**Owner request.** “I'm not editing a text file on the VR device, is this part
+of the launcher? … for a quick test, can we make that an option I choose as it
+starts up?” (`aoe2wxr_roll.txt` was a marker beside the DLL; launcher did not
+touch it.)
+
+**Changed (`tools/launcher/wxr_launcher.cpp` only):**
+- Added checkbox **IDC_ROLLPLUS**: `Table roll: flip sign to +1  (unchecked =
+  default -1)`. Window enlarged to 560×396; Run Tests/Quit shifted to y=244,
+  status to y=292.
+- Initial state reads existing `aoe2wxr_roll.txt` (root first, then `age2_x1`)
+  with the same first-byte rule as `composite.cpp` (`-` → -1, anything else →
+  +1; absent → unchecked default -1).
+- On title launch **and** on Run Tests, `ApplyRollSign()` writes `"1\r\n"` to
+  `aoe2wxr_roll.txt` in **both** title folders (checked) or deletes it from
+  both (unchecked, code default −1). Logs initial value, checkbox clicks, and
+  each folder apply; `ClearStaleTestMarkers` still leaves roll as a setting.
+- `Release\Deployables\README.txt` updated: launcher checkbox description and
+  corrected roll-marker semantics (absent = default −1, `"1"` = alternate).
+
+**Built.** `tools\launcher\out\aoe2wxr_launcher.exe`, 121,856 bytes, sha256
+`8E7BACB5633B2E6069F813FC9B50D87964B287DD04BC61E009DB134A27CE27BC`.
+Copied to `Release\Deployables`, `E:\tmp\AOE2` staging, and the PC test copy
+(all hashes match). Updated `README.txt` hash `4BD40DDC…84550F` copied to
+staging too. `d3d9.dll` unchanged `0ACF0102…`.
+
+**Verified by UI automation on the PC test copy (actual launcher window,
+`GetDlgItem`/`BM_CLICK`/`BM_GETCHECK`):**
+- Existing `aoe2wxr_roll.txt=1` in both folders → checkbox starts **checked**;
+  uncheck → log `roll: launcher choice -> -1 (default, XOPS)`; click The
+  Conquerors → both markers **removed**, log `roll: default -1 (marker
+  removed)` in both folders.
+- Markers absent → checkbox starts **unchecked**; check → log `+1 (alternate)`;
+  click Age of Kings → both markers written with content `1`, log `roll: +1
+  (aoe2wxr_roll.txt=1) written` in both folders.
+- Test game processes killed; roll markers removed afterwards; PC test copy
+  returned to no-roll-marker state. Launcher log is in the PC test copy only.
+
+**Note for staging:** `E:\tmp\AOE2` still has `aoe2wxr_roll.txt = 1` in both
+slots from the earlier A/B, so the new launcher will start with the checkbox
+**checked**; the owner can uncheck it to return to default −1 without editing
+files. Launcher was only tested on the PC desktop copy, not on device yet.
+
+---
+
+## 2026-12-18 (later) — Device-test fixes: XrAPI shutdown, table distance, FOV, crosshair, gameplay key filter
+
+**Owner report from device test (2026-12-18):**
+1. Run Tests works, but XrAPI was not shut down as the tests close, so the
+   launcher reappeared while still in full PCVR mode (stretched full display).
+2. Default table position relative to the HMD too close — move a little further.
+3. Table still distorts as the view rotates, hard to tell if roll is correct.
+4. Yellow cursor square a bit too big — smaller now, later hide/laser pointer.
+5. Ignore keyboard keys ENTER, SPACE, X, Y, A, B during gameplay so controller
+   XrAPI face buttons can be used without triggering normal game actions.
+6. Asked whether `aoe2wxr_selftest.exe` is still used or only the launcher.
+
+**Changed:**
+- **XrAPI shutdown (`src/xr/client.cpp/.h`, `src/d3d9_proxy.cpp`,
+  `tools/selftest/wxr_selftest.cpp`):**
+  - new `XrShutdown()`: sends `0 0 0 0 90 90` (MODE_VR=0) and deletes
+    handshake `vr` + `input_version`; called from `DLL_PROCESS_DETACH` before
+    `IntroSkipShutdown()`/`LogShutdown()`.
+  - self-test `CleanupXrSession()` sends three MODE_VR=0 packets to 7278 and
+    deletes `vr`/`input_version`; called after every `RunOne` (games are killed
+    by `TerminateProcess`, so detach does not run) and once at the end of
+    `WinMain` before summary. Also fixed the self-test's fallback path bug
+    (`"%cxrtemp"` -> `"%c:\\xrtemp"`, which had been writing/deleting in
+    `Exrtemp` instead of `E:\xrtemp`).
+  - Verified on PC with UDP capture on 7278 while running
+    `aoe2wxr_selftest.exe 15`: 1296 packets total — 1285 menu `MODE_VR=0`
+    (fov 106.26x90) + 11 explicit cleanup `0 0 0 0 90.00 90.00`; after exit
+    both `E:\xrtemp\vr` and `input_version` were absent; summary 2/2 PASS.
+- **Default table distance (`src/render/table.cpp`, `src/render/table.h`,
+  `aoe2wxr_table.txt`):** `table_near` default **0.35 → 0.55 m** (20 cm farther
+  from the HMD; table centre z now 1.15 m). Updated shipped configs in
+  `Release\Deployables` (both slots), `E:\tmp\AOE2` staging (both slots), and
+  PC test copy `age2_x1\aoe2wxr_table.txt`. Existing device config files had
+  to be updated too, because a saved `table_near=0.35` overrides the code
+  default.
+- **Distortion on head rotation (`src/render/composite.cpp/.h`,
+  `src/d3d9_proxy.cpp`):** outbound 7278 FOV was hard-coded `90.00 90.00`
+  while the projection actually renders vertical 90° and horizontal
+  `2*atan(aspect*tan(45°))` — **102.68° at 1280×1024, 121.28° at 1920×1080**
+  (violating C7 "send the FOV you actually render with"). New
+  `CompositeGetRenderFovDeg()` derives both from live texture/frame aspect and
+  `Table().fovY`; `PresentFrame` sends those every frame and logs
+  `xr: outbound FOV %.2f x %.2f deg` on change. PC tests confirm wire values
+  `102.68 90.00` (x1) and `121.28 90.00` (aok); menu = `106.26 90.00`.
+  Device verification of the skew is still owed.
+- **Crosshair (`src/render/composite.cpp`):** half-size `0.022 → 0.011 m`
+  (4.4 cm → **2.2 cm** square); full hide + basic active-hand laser pointer
+  left for later as requested.
+- **Gameplay keyboard filter (`src/input/msg_hook.cpp`):** while
+  `AeInGame()!=0` (a match), **ENTER, SPACE, X, Y, A, B** are swallowed from
+  message queue (`PeekMessageA`/`GetMessageA`, including WM_CHAR) and zeroed
+  from `GetKeyState`/`GetAsyncKeyState`/`GetKeyboardState`; menus/modals are
+  unaffected. Logs `key-filter: gameplay ignores vk=0x..` (rate-limited).
+  `tools\pc_test` now posts a real `WM_KEYDOWN/UP X` to the game window during
+  a match on both titles and asserts `key-filter: gameplay ignores vk=0x58`.
+- **Selftest:** still present and still used — the launcher's Run Tests button
+  launches `aoe2wxr_selftest.exe`; keep it deployed. Answer to owner: use
+  launcher for play/roll option; selftest runs behind Run Tests (and can be
+  run standalone for boot acceptance).
+
+**Built / deployed:**
+- `d3d9.dll` 226,304 bytes sha256
+  `17E927DF18881C2EF157B656AF491B1AA4D4231DF18942B2554B9B20B8BC973B`
+  (build\out, Release\Deployables both slots, E:\tmp\AOE2 both slots, PC test
+  copy both slots).
+- `aoe2wxr_selftest.exe` 153,600 bytes sha256
+  `B531083FC2D01A9A8CCB909290D3C5D16F5C15BD599BE9FF8E73018541F84EFA`
+  (tools\selftest\out, Release\Deployables, E:\tmp\AOE2, PC test copy).
+- `aoe2wxr_table.txt` 280 bytes sha256
+  `E0CD2A9E50059C551ECC0A714A00F0D5831EF7F52424D27BA00BF8F794D3BDCC`
+  (Release\Deployables both, E:\tmp\AOE2 both, PC test copy age2_x1).
+- Launcher unchanged `8E7BACB5…`; README unchanged `4BD40DDC…`.
+
+**Verified via `tools\pc_test\run_pc_matrix.ps1` on `17E927DF…` — 0 failed runs:**
+pointer x1 **64/64**, pointer aok **64/64**, menu x1 **11/11**, menu aok
+**11/11**, transform x1 **65/65**; relay `-selftest` PASS each; includes new
+FOV and key-filter checks and updated near=0.55 config. Helper default config
+near updated to 0.55 too (otherwise base game aim math assumed 0.35 and 11
+base checks failed until fixed).
+
+**Unproven:** all on Quest to verify — mode 0 cleanup after Run Tests, table
+distance feel, whether correct FOV removes the head-rotation skew (if not,
+try `aoe2wxr_flat.txt` control and inspect logs), smaller crosshair, whether
+the gameplay filter catches whatever input the runtime/controller sends for
+those keys (PC test confirms messages/state hooks; device runtime path still
+needs observation).
+---
+
+## 2026-12-19 — Device logs read: roll default confirmed, Conquerors still fails active, deferred runtime start + flat virtual cursor
+
+**Owner supplied copied device logs (E:\tmp\AOE2\DeviceTest, run 23:53–23:55 on
+build 17E927DF… / selftest B531083F…) and stated: the default roll value is
+correct.**
+
+**What the logs show:**
+- AoK PASSES on device: full boot, intro skipped, table up, poses PASS
+  (10 camera lines, fwd span 0.47), xr: outbound FOV 102.68 x 90.00 deg
+  (1280x1024; 106.26 at 800x600), key-filter: gameplay ignores vk=0x0D
+  observed in the match, table line near=0.55.
+- The Conquerors STILL FAILS MOD ON: on, 
+ohooks, 
+ohooks+noskip each
+  stop immediately after eal d3d9: … -> 7A420000 (~2.1 s), before
+  Direct3DCreate9(sdk=32) -> …, with no xr: lines; passive boots fully
+  (CreateDevice, first Present, clean exit). XrInitAsync was already in the
+  failing build, so the loader-lock/async-XR theories are dead. Active+nohooks+
+  noskip vs passive differed only in two threads started inside our
+  Direct3DCreate9 export: the XR init thread and the idle pump thread.
+- The 23:54 run actually used roll sign +1 because staging still had
+  oe2wxr_roll.txt = 1 (launcher log wrote +1 at 23:53:25), and the mod log's
+  "aoe2wxr_roll.txt absent/present" text was wrong because it was derived from
+  ollSign < 0.
+
+**Changes made (build 9956F247…):**
+- src/d3d9_proxy.cpp: Direct3DCreate9 no longer starts XR or the pump.
+  New StartRuntimeOnce() runs at the first Hooked_Present, calling
+  XrInitAsync() and StartPumpOnce() after the game owns a live device.
+  Diagnostic markers oe2wxr_noxr.txt / oe2wxr_nopump.txt (g_noxr,
+  g_nopump, read in ReadFlags) isolate the two components if needed; log
+  untime: start at first present (xr=1 pump=1).
+- src/render/composite.cpp/.h: **virtual cursor in FLAT/fullscreen frames** —
+  HideOsCursorOnce() hid the OS cursor once for the whole mod; flat branch
+  draws a small yellow arrow with dark outline at the OS cursor's client
+  position mapped through the frame's fit and roll rotation
+  (DrawFlatCursor), logs composite: flat virtual cursor drawn at client
+  (x,y) -> canvas (x,y). Fixes the cursor being invisible after returning
+  from the table to 2D menus (owner report). Roll-sign log now reports actual
+  marker state/value ("absent" / "= 1 (flipped)" / "= -1").
+- 	ools/selftest/wxr_selftest.cpp: ladder extended with
+  kNoXr (
+ohooks+noskip+noxr) and kNoPump (
+ohooks+noskip+nopump)
+  before passive; mode labels, expectations and marker cleanup updated.
+- 	ools/clear_markers.h: new markers added to the transient cleanup list;
+  launcher rebuilt (E652DBF6…) so it clears them.
+- Staging E:\tmp\AOE2 roll markers removed (both slots) per owner's default
+  -1 confirmation; README updated (323EE92C…).
+- Selftest B531083F… -> A91CE7A5…; d3d9 17E927DF… -> 9956F247….
+
+**Verified on PC:** pointer x1/aok 64/64, menu x1/aok 11/11, transform x1
+65/65, 0 failed matrix runs on 9956F247…; menu log shows
+composite: flat virtual cursor drawn at client (400,300) -> canvas (400,300);
+desktop selftest 2/2 PASS, exit 0.
+
+**Unproven:** device run of 9956F247… + A91CE7A5… — does Conquerors boot
+MOD ON with first-Present runtime start; if not, +noxr/+nopump rows name the
+trigger; virtual arrow visibility/tracking in menus; FOV/roll/distortion,
+0.55 m table, 2.2 cm crosshair, key filter on device; Run Tests cleanup.

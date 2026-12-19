@@ -6,6 +6,7 @@
 
 #include "../log.h"
 #include "../xr/client.h"
+#include "../input/cursor_hook.h"
 #include "../input/pointer.h"
 #include "table.h"
 
@@ -54,6 +55,64 @@ struct VtxC {
   DWORD color;
 };
 const DWORD kFvfC = D3DFVF_XYZ | D3DFVF_DIFFUSE;
+
+// Screen-space coloured vertex for the flat-mode virtual cursor.
+struct Vtx2C {
+  float x, y, z, rhw;
+  DWORD color;
+};
+const DWORD kFvf2C = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+
+// The mod draws its own pointer in both presentations (crosshair on the
+// table, arrow cursor in flat/menu frames). Hide the OS cursor once we own
+// the presentation; otherwise the real cursor shows over menus at startup and
+// is lost after the table hid it (owner report 2026-12-19).
+void HideOsCursorOnce() {
+  static bool hidden = false;
+  if (hidden) return;
+  hidden = true;
+  int guard = 0;
+  while (ShowCursor(FALSE) >= 0 && guard++ < 32) {
+  }
+  Log("pointer: OS cursor hidden (the mod draws its own in both modes)");
+}
+
+// A small yellow arrow with a dark outline at (tipx,tipy) in canvas pixels.
+// The canvas is rotated by (c,s) in flat/roll-compensated mode; the cursor
+// rotates with it so it still sits at the same game pixel.
+void DrawFlatCursor(IDirect3DDevice9* dev, float tipx, float tipy, float c,
+                    float s) {
+  static const float kArrow[7][2] = {
+      {0.0f, 0.0f},   {0.0f, 17.0f},  {4.4f, 12.9f}, {7.2f, 19.2f},
+      {10.0f, 17.9f}, {7.2f, 11.7f},  {11.8f, 11.7f}};
+  const DWORD kOutline = D3DCOLOR_XRGB(0, 0, 0);
+  const DWORD kFill = D3DCOLOR_XRGB(255, 224, 0);
+
+  Vtx2C vs[7];
+  for (int i = 0; i < 7; ++i) {
+    const float ox = kArrow[i][0];
+    const float oy = kArrow[i][1];
+    vs[i].x = tipx + ox * c - oy * s;
+    vs[i].y = tipy + ox * s + oy * c;
+    vs[i].z = 0.0f;
+    vs[i].rhw = 1.0f;
+    vs[i].color = kOutline;
+  }
+  dev->SetTexture(0, NULL);
+  dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+  dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+  dev->SetFVF(kFvf2C);
+  dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 5, vs, sizeof(Vtx2C));
+
+  for (int i = 0; i < 7; ++i) {
+    const float ox = 1.5f + kArrow[i][0] * 0.66f;
+    const float oy = 2.2f + kArrow[i][1] * 0.72f;
+    vs[i].x = tipx + ox * c - oy * s;
+    vs[i].y = tipy + ox * s + oy * c;
+    vs[i].color = kFill;
+  }
+  dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 5, vs, sizeof(Vtx2C));
+}
 
 // The room lives in table.h/table.cpp: metres, loaded from aoe2wxr_table.txt.
 
@@ -128,6 +187,26 @@ void CompositeSetWrapperScales(int scales) {
   if (scales != 0) {
     Log("composite: capture whole canvas (wrapper scales the frame)");
   }
+}
+
+// What the table projection in CompositeDraw actually covers. The vertical
+// field is table.fovY; CompositeDraw's xScale is f/aspect, so the horizontal
+// half-angle tangent is tan(fovY/2) * aspect. Sending 90x90 while rendering
+// 102.68x90 at 5:4 tells the runtime the wrong angular extent and shows up as
+// distortion when the head rotates (C7: send what you actually render with).
+void CompositeGetRenderFovDeg(float* fovXDeg, float* fovYDeg) {
+  const float fovy = Table().fovY;
+  float aspect = 4.0f / 3.0f;
+  if (g_h > 0 && g_w > 0) {
+    aspect = (float)g_w / (float)g_h;
+  } else if (g_srcW && g_srcH) {
+    aspect = (float)g_srcW / (float)g_srcH;
+  }
+  const float halfY = fovy * 3.14159265f / 360.0f;
+  const float fovx =
+      2.0f * atanf(tanf(halfY) * aspect) * 180.0f / 3.14159265f;
+  if (fovXDeg) *fovXDeg = fovx;
+  if (fovYDeg) *fovYDeg = fovy;
 }
 
 bool CompositeCreate(IDirect3DDevice9* dev) {
@@ -381,6 +460,7 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
   }
 
   dev->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
+  HideOsCursorOnce();
 
   dev->SetVertexShader(NULL);
   dev->SetPixelShader(NULL);
@@ -523,6 +603,39 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
           "compensated",
           flatMode ? "FLAT" : "fullscreen", dw, dh, cw, chh);
     }
+
+    // Virtual cursor for flat/menu frames. The mod hides the OS cursor once
+    // it owns the presentation, and the table cannot bring it back when the
+    // game returns to 2D menus (owner report 2026-12-19). Draw our own arrow
+    // at the real cursor's client position, mapped through the same fit and
+    // roll the frame just used, so menus and modals always have a pointer.
+    {
+      const HWND gw = wxr::CursorHookGameWindow();
+      POINT cp;
+      RECT cr;
+      if (gw && GetCursorPos(&cp) && ScreenToClient(gw, &cp) &&
+          GetClientRect(gw, &cr)) {
+        const float kw = (float)(cr.right - cr.left);
+        const float kh = (float)(cr.bottom - cr.top);
+        if (kw > 0.0f && kh > 0.0f && cp.x >= 0 && cp.y >= 0 &&
+            (float)cp.x < kw && (float)cp.y < kh) {
+          const float u = ((float)cp.x + 0.5f) / kw;
+          const float v = ((float)cp.y + 0.5f) / kh;
+          const float lx = (u - 0.5f) * dw;
+          const float ly = (v - 0.5f) * dh;
+          const float tipx = cx + lx * c - ly * s;
+          const float tipy = cy + lx * s + ly * c;
+          DrawFlatCursor(dev, tipx, tipy, c, s);
+          static bool loggedCursor = false;
+          if (!loggedCursor) {
+            loggedCursor = true;
+            Log("composite: flat virtual cursor drawn at client (%ld,%ld) -> "
+                "canvas (%.0f,%.0f)",
+                (long)cp.x, (long)cp.y, tipx, tipy);
+          }
+        }
+      }
+    }
   } else {
     // ------------------------------------------------------------- the table
     //
@@ -586,7 +699,8 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
                   wxr::ModuleDir());
       HANDLE h = CreateFileA(rp, GENERIC_READ, FILE_SHARE_READ, NULL,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-      if (h != INVALID_HANDLE_VALUE) {
+      const bool haveRollFile = h != INVALID_HANDLE_VALUE;
+      if (haveRollFile) {
         char b[32] = {0};
         DWORD n = 0;
         ReadFile(h, b, sizeof(b) - 1, &n, NULL);
@@ -594,7 +708,8 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
         rollSign = (b[0] == '-') ? -1 : 1;
       }
       Log("camera: roll sign %+d (aoe2wxr_roll.txt %s; default -1 = XOPS)",
-          rollSign, rollSign < 0 ? "present" : "absent");
+          rollSign, !haveRollFile ? "absent"
+                                  : (rollSign > 0 ? "= 1 (flipped)" : "= -1"));
     }
     if (rollSign < 0) {
       float u0[3] = {0.0f, 1.0f, 0.0f};  // world up, minus its fwd component
@@ -725,7 +840,9 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     // fighting it for depth.
     const PointerHit& ph = Pointer();
     if (ph.valid) {
-      const float s = 0.022f;
+      // 2.2 cm square (was 4.4 cm, owner: "a bit too big"). The yellow square
+      // stays until the basic active-hand laser pointer replaces it.
+      const float s = 0.011f;
       const DWORD colour = D3DCOLOR_XRGB(255, 224, 0);
       // The crosshair rotates WITH the table (same forward rotation as
       // TableToWorld, about the hit point): an axis-aligned square on a
@@ -755,17 +872,8 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
       }
     }
 
-    // The Windows cursor is drawn in SCREEN space and cannot follow a
-    // perspective table - which is exactly what the owner saw on the title
-    // screen. While the table is the presentation, ours is the only pointer.
-    static bool cursorHidden = false;
-    if (!cursorHidden) {
-      int guard = 0;
-      while (ShowCursor(FALSE) >= 0 && guard++ < 32) {
-      }
-      cursorHidden = true;
-      Log("pointer: OS cursor hidden (the table has its own)");
-    }
+    // The OS cursor was already hidden on the first composite draw
+    // (HideOsCursorOnce): below the table the crosshair is the pointer.
 
     static bool logged = false;
     if (!logged) {

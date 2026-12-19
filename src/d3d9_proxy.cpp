@@ -177,6 +177,8 @@ bool g_censusMute = false;  // true while WE draw (PresentFrame): our own
 bool g_passive = false;  // logging only: no hooks, no VR, no drawing
 bool g_nohooks = false;  // active, but WITHOUT the input hooks
 bool g_nodraw = false;   // active, but WITHOUT our drawing
+bool g_noxr = false;     // diagnostic marker: skip the XrApi client (pump only)
+bool g_nopump = false;   // diagnostic marker: skip the idle pump (XrApi only)
 bool g_probe = true;  // S3: draw a visible rectangle. See ReadFlags().
 long g_presents = 0;
 
@@ -643,11 +645,27 @@ HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
              d.Height, c.right, c.bottom, g_srcW, g_srcH);
   }
 
-  // Outbound every frame. 90 degrees is the projection this build draws; see
-  // CORRECTIONS.md C7 - send what you actually render with.
+  // Outbound every frame: the FOV this build actually projects with - the
+  // vertical value from the table config and the horizontal derived from the
+  // live frame aspect (C7: sending a constant while the horizontal half-angle
+  // differs misdescribes the image and distorts it when the head rotates).
   // Menus are flat (MODE_VR 0), a match is the table (MODE_VR 1).
   UpdatePresentationState();
-  wxr::XrSendModes(90.0f, 90.0f, g_inGame);
+  float outFovX = 90.0f, outFovY = 90.0f;
+  wxr::CompositeGetRenderFovDeg(&outFovX, &outFovY);
+  wxr::XrSendModes(outFovX, outFovY, g_inGame);
+  {
+    static float lastFx = -1.0f, lastFy = -1.0f;
+    static int lastSw = -1, lastSh = -1;
+    if (lastFx < 0.0f ||
+        (outFovX > lastFx + 0.01f || outFovX < lastFx - 0.01f) ||
+        (outFovY > lastFy + 0.01f || outFovY < lastFy - 0.01f) ||
+        g_srcW != lastSw || g_srcH != lastSh) {
+      lastFx = outFovX; lastFy = outFovY; lastSw = g_srcW; lastSh = g_srcH;
+      wxr::Log("xr: outbound FOV %.2f x %.2f deg (frame %dx%d inGame=%d)",
+               outFovX, outFovY, g_srcW, g_srcH, g_inGame ? 1 : 0);
+    }
+  }
 
   // The ray, onto the table, to a pixel. Runs before the draw so the crosshair
   // and the game cursor are one frame old at worst.
@@ -895,6 +913,28 @@ void StartPumpOnce() {
            g_freerun ? "aoe2wxr_freerun.txt" : "canvas implies the pump");
 }
 
+// Start the XR client and the idle pump only once the game has reached its
+// first real Present. Starting either while the game is still inside
+// Direct3DCreate9/CreateDevice is what still killed age2_x1 on device
+// (2026-12-18: active builds died at the real Direct3DCreate9 call even with
+// XrInitAsync, while passive - which starts neither - booted). The marker
+// switches exist only for the self-test's single-variable bisect.
+void StartRuntimeOnce() {
+  static volatile LONG started = 0;
+  if (InterlockedCompareExchange(&started, 1, 0) != 0) return;
+  if (g_passive) return;
+  if (g_noxr)
+    wxr::Log("runtime: XR client skipped (aoe2wxr_noxr.txt)");
+  else
+    wxr::XrInitAsync();
+  if (g_nopump)
+    wxr::Log("runtime: idle pump skipped (aoe2wxr_nopump.txt)");
+  else
+    StartPumpOnce();
+  wxr::Log("runtime: start at first present (xr=%d pump=%d)",
+           g_noxr ? 0 : 1, g_nopump ? 0 : 1);
+}
+
 void CensusFlush();  // defined below, with the census hooks
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
@@ -914,7 +954,12 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
   g_pumpFailures = 0;  // a game present proves the device is alive again
 
   const long n = InterlockedIncrement(&g_presents);
-  if (n == 1) wxr::Log("Present: first frame - we are in the device");
+  if (n == 1) {
+    wxr::Log("Present: first frame - we are in the device");
+    // Deferred startup: safe now that the game owns a live device and has
+    // completed its own Direct3DCreate9/CreateDevice (see StartRuntimeOnce).
+    StartRuntimeOnce();
+  }
 
   // A heartbeat at normal level, not just verbose. On device the first log
   // we got back ended mid-session with no DLL_PROCESS_DETACH, so anything
@@ -1474,6 +1519,15 @@ void ReadFlags() {
               wxr::ModuleDir());
   if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) g_probe = false;
 
+  // Diagnostic single-variable switches for the age2_x1 startup bisect:
+  // noxr leaves only the idle pump, nopump leaves only the XrApi client.
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_noxr.txt",
+              wxr::ModuleDir());
+  g_noxr = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_nopump.txt",
+              wxr::ModuleDir());
+  g_nopump = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+
   // Idle pump: keep presenting when the game stops (the menu case). Opt-in
   // until it has been proven on a headset. The thread is started from DllMain
   // once the mode is known - passive and nodraw must never run it.
@@ -1573,14 +1627,11 @@ extern "C" int AeWrapperScales() {
 // ---------------------------------------------------------------- exports
 
 extern "C" IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
-  // Stage 4: the XrApi client starts here, not in DllMain - this is the first
-  // moment we are called outside the loader lock, and it is early enough to
-  // catch every frame. Deferred to its own thread (XrInitAsync): age2_x1
-  // on device exits at exactly this call with inline socket setup
-  // (2026-12-08 bisect), empires2 survives it - do not inline it again.
-  if (!g_passive) wxr::XrInitAsync();
-  StartPumpOnce();  // pump thread creation deferred out of DllMain (see there)
-
+  // The XR client and the idle pump are NOT started here. Both are deferred to
+  // StartRuntimeOnce() at the first Present: age2_x1 on device dies inside the
+  // real Direct3DCreate9 when either of our threads is alive at this point
+  // (2026-12-18 bisect: every active mode died, passive booted; XrInitAsync
+  // alone did not fix it). By the first Present the game owns a live device.
   static PFN_Direct3DCreate9 real = NULL;
   if (!real) real = (PFN_Direct3DCreate9)RealProc("Direct3DCreate9");
   if (!real) return NULL;
@@ -1765,6 +1816,7 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
       // Not guaranteed to run. Observed absent on Quest 3, where the
       // container appears to be killed outright. Never defer anything that
       // matters to here - treat it as a courtesy, not a shutdown path.
+      wxr::XrShutdown();
       wxr::IntroSkipShutdown();
       wxr::Log("Present frames total: %ld", g_presents);
       wxr::LogShutdown();

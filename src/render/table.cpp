@@ -14,7 +14,7 @@ namespace {
 // table was being placed; 1.50 is the shipping default and what the shipped
 // aoe2wxr_table.txt carries. The transform defaults are the identity: a
 // config with no table_x/z/yaw/scale keys behaves exactly as before.
-TableGeom g_table = {1.50f, 0.75f, 1.60f, 1.20f, 0.35f, 90.0f,
+TableGeom g_table = {1.50f, 0.75f, 1.60f, 1.20f, 0.55f, 90.0f,
                      0.0f,  0.0f,  0.0f,  1.0f};
 bool g_loaded = false;
 FILETIME g_stamp = {0, 0};

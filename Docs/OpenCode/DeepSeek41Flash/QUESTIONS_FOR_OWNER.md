@@ -1,97 +1,60 @@
-# Questions for the owner (session of 2026-11-29/30)
+# Questions for the owner — 2026-12-17
 
-Written while you slept, so the session could keep working instead of stopping.
-Answer the ones that matter; the rest can wait.
+Open items only; older questions (2026-11-29/30) are answered in
+`DECISIONS.md` / `QUESTIONS.md`. Ask when each item is actually needed, not
+all at once.
 
-## Blocking the device tests
+## Needed for the next device/relay cycle
 
-1. **`windowed=0` persists on device.** Every device log says `CreateDevice: …
-   windowed=0` even though the game folder's `dxwrapper.ini` has
-   `FullscreenWindowMode = 1` under `[d3d9]`. On the PC the same file works
-   (`windowed=1`). So the container is reading a *different* config. Do you know
-   where WinlatorXR keeps its Dd7to9/dxwrapper settings — a per-container
-   setting, or a file inside the image at
-   `/data/user/0/com.winlator.cmod/files/imagefs/`?
+1. **Roll sign + distortion.** Default `-1` is confirmed correct (owner,
+   2026-12-19) — staging markers removed. New build `9956F247…` (after
+   `17E927DF…`'s true outbound FOV) is ready to check whether the table still
+   distorts when you rotate your view; if distortion is gone, the roll question
+   is settled. If it remains, preserve `xr: outbound FOV …` and try the
+   `aoe2wxr_flat.txt` control.
+2. **Device test of `9956F247…` + selftest `A91CE7A5…`:** (a) Conquerors boot
+   MOD ON — the XR client and idle pump now start at the first `Present`, and
+   the selftest ladder adds +noxr / +nopump rows if it still dies; (b) 2D
+   menus/modals now draw a virtual yellow arrow cursor at the OS cursor
+   position — confirm it is visible/tracks after returning from the table;
+   (c) Run Tests returns to flat launcher, table near 0.55, 2.2 cm crosshair,
+   and gameplay ENTER/SPACE/X/Y/A/B ignored. Note: if the device folders still
+   have `aoe2wxr_roll.txt = 1`, uncheck the launcher checkbox once to remove it.
+2. **2D flash.** Did the table flash back to flat on the latest device run
+   (AoK or Conquerors)? If yes, the instrumented log lines (`swapchain:
+   Present`, `composite: draw failed`, stale-frame rebuild) are the arbiter —
+   please preserve that log.
+3. **Checkpoint 6 comfort judgement** (once roll/flash settled): table still
+   when head still, no swim on quick turns, lean right way/right amount,
+   horizon level, readable.
 
-2. **Container resolution.** Which do you want to ship: 1400x1400 (square, suits
-   the panels, more pixels for our layer) or 1280x1024 (matches the game's own
-   max mode exactly, no empty border)? The answer decides whether the table
-   fills the capture.
+## Needed before building the next features
 
-3. **Can the `Avi` folder be renamed on the device install?** The cutscenes are
-   Indeo IV50 and cannot decode — the game hangs on a black frame or exits. If
-   missing movies are tolerated, renaming the folder removes the whole problem
-   and the intro skip becomes unnecessary.
+4. ~~Active-hand switch first press~~ — fixed 2026-12-17 (`UpdateRayHit`
+   before `UpdatePress`); helper asserts first-press left-hand aim and passes.
+5. **In-game table/VR menu opener.** Both-sticks click was recorded 2026-11-30;
+   is that still the opener, or a radial sector / other chord? (Y/B are radials,
+   left menu = main menu, grip/trigger are pointer/table.)
+6. **Grip deselect rule** — release-without-movement, or radial sector? Grip
+   priority is recorded as radial-open > moving panel > deselect; confirm.
+7. **Table default ownership** — should the launcher UI write
+   `aoe2wxr_table.txt`, or is the shipped file + in-game Save enough? (Launcher
+   currently does not write it at all.)
+8. **EULA auto-accept** — implemented (`intro_skip.cpp`); only confirm whether
+   other modal dialogs should also auto-dismiss (EULA-ESC trap noted: synthetic
+   key gated on process id presses Decline — do not use keys for dialogs).
 
-## Design confirmations
+## For later / policy
 
-4. **Eye height default.** You said 1.5 m; the code currently uses 1.60. Confirm
-   1.5 as the shipped default.
-
-5. **Dominant hand.** Default right until a left click from the other hand, with
-   a "never swap" option. Confirm the default for left-handed players is a
-   launcher setting rather than a first-run question.
-
-6. **One-handed mode.** Active hand's stick = size, hand twist = yaw. Confirm
-   that "twist" means yaw about the table's up axis (not the hand's local axis).
-
-7. **`H` on right stick click** — confirm that stays, and whether a double-tap
-   should cycle idle villagers (so one press is not doing two jobs).
-
-## For later, not now
-
-8. **Radial capacity.** The pre-HD hotkey list has ~45 actions and the build
-   menus alone have 17 entries under `B`. Four rings of eight cannot hold that:
-   two-level rings (menu, then build category) or paged rings — your call.
-
-9. **Table menu opener.** Y and B are radials, the left menu button is the game's
-   ESC, grip and trigger are pointer/table. Nothing is free. Which input opens
-   the in-game settings menu?
-
-10. **Deselect on grip**: release-without-movement, or a radial sector? Grip is
-    already the table's.
-
-## Notes on what I did while you slept
-
-- Fixed the selftest's A+X listener: the field counter skipped 29 tokens instead
-  of 30, so it landed on the frame id instead of the bool string. It now reads
-  the buttons correctly.
-- Exported `KeyPulse` out of `msg_hook.cpp`'s anonymous namespace so other files
-  can hold a key down.
-- Tested on the PC only. Nothing on your install was deleted; every file we
-  overwrite is ours, and the only game-original files touched are none.
-
-## Added 2026-11-30, after the night's work
-
-11. **Question 3 (rename the `Avi` folder) is now moot** - the movies are
-    dismissed by a posted message, verified on both titles, including in passive
-    mode. No need to touch the folder, and no need for the intro skip to depend
-    on any input transport.
-
-12. **The desktop test install has a local `ddraw.dll` + `dxwrapper.dll`.** That
-    is Dd7to9, and the log now says so instead of warning. Confirm the headset
-    install has the same pair *inside the container image*, not copied beside
-    the exe - if you ever copied `Release\dxwrapper-1.7\` into the game folder on
-    the headset, that is the second wrapper that crashed `age2_x1`.
-
-13. **Where should the selftest's output land on the headset?** It writes beside
-    the exe: `selftest_summary.txt` and up to eight `selftest_*.txt`. If that
-    folder is awkward to get files out of, say so and I will write them to
-    `Z:\tmp\xr\` instead, which is where the mod already handshakes.
-
-14. **Which resolution do you want the container at** for the first successful
-    table (1400x1400 or 1280x1024)? It only matters once the table is being
-    tuned, but it decides what "the table fills the capture" means in the logs.
-
-15. **Frame rate on device.** Nothing in the mod can measure it honestly - the
-    self test kills the game, so `Present frames total` is never written. If
-    WinlatorXR has a counter, that is the number to quote; otherwise I can log
-    presents per 5 s at verbose, which is a different thing (it measures our
-    Present, not the game's own loop).
-16. **The idle pump is now on by default whenever the launcher starts a title**
-    (`aoe2wxr_freerun.txt`). It is a second thread presenting the frame about
-    70 times a second *only when the game has gone quiet for 120 ms*, which is
-    what makes the menu table live instead of a frozen picture. It is off during
-    the self test so a crash there is not confused with it. If you would rather
-    have it off by default, delete the marker file and say so - but then the
-    menu will be a photograph again.
+9. **Root `CLAUDE.md` stack pin vs measured device reality.** Root CLAUDE.md
+   pins cnc-ddraw 7.1.0.0 + `direct3d9` + `nonexclusive=true`, which matches
+   desktop tests; measured device is Dd7to9 exclusive fullscreen 1280×1024.
+   Amend root `CLAUDE.md` or leave as the desktop-pin statement?
+10. **Base game (`empires2.exe`) on Quest** — when should it be tested on
+    device relative to Conquerors boot/roll work? (Desktop parity is done;
+    in-match InputAPI click path on base is still desktop-unverified because
+    no real 7728 runtime is on the desktop; synthetic wire capture now passes.)
+11. **Double-click gap** — leave 700 ms as a shipped default or expose as a
+    setting once measured on device?
+12. **SWGB/future titles** — still gated on AoE2 Milestone 6; confirm when you
+    want the shared-layer/adapter boundary drawn.

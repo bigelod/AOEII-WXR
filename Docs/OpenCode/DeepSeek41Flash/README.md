@@ -1,71 +1,104 @@
 # OpenCode / DeepSeek V4.1 Flash — working notes
 
-**Written 2026-11-20**, at the start of this session, after reading in order:
+**Refreshed 2026-12-17** at the owner's instruction, after reading in order:
 
-1. `Docs/general_wxr/` — all of it except `XRAPI_UPGRADE.md` beyond its headings
-   (that file is explicitly "only once a port works", and this one has not
-   reached Milestone 6 yet).
-2. `Docs/ClaudeCode/` — `PROJECT_OVERVIEW`, `CURRENT_STATUS`, `PROJECT_PLAN`,
-   `BUG_FIXES`, `DEPLOY`, all read in full.
-3. `Docs/MetaAI/` — all five documents, plus the `Phase1Proj` skeleton's shape.
-   That set is history: `Docs/ClaudeCode/PROJECT_OVERVIEW.md` section 7 already
-   corrects it, and I found nothing in it worth re-adopting.
-4. `Docs/FutureGames/README.md` (the family-level document only — the four
-   per-game folders are deliberately gated on Milestone 6 and are not needed to
-   work on AoE2).
-5. The actual tree: `src/`, `build/`, and `git log`.
+1. `Docs/OpenCode/TinselAlpha/` — the previous OpenCode session's work
+   (2026-12-07 → 2026-12-08): `README`, `STATE_OF_PLAY`, `DIVERGENCES` T1–T10,
+   `NEXT_STEPS`, `WORKLOG` in full. Its evidence is strong; its status pages
+   were written before the last night's device-debug fixes and are partially
+   stale (details in `WORKLOG.md`, 2026-12-17 entry).
+2. `Docs/general_wxr/` — `CLAUDE.md`, `README`, `XRAPI_V0_4_DESC`, `TIPS`,
+   `FIRST_STEPS`, `TOOLS`, `VD2XRAPI05`, `DEVELOPMENT_ADVICE`, `PC_INPUT`,
+   `WINLATORXR_DESC`, `XRAPI_UPGRADE`, `PROJECT_PLAN` in full.
+3. The tree at HEAD `8ebba49` (2026-12-08 00:51, “Further progress on AoE2
+   WXR”), working tree clean; built and staged binaries re-hashed and matched.
+
+The earlier entries in this folder (2026-11-20 → 2026-12-02) remain as the
+evidence trail for that period. Their *status* pages were stale; the live
+status pages are the ones rewritten on 2026-12-17.
 
 ## What these notes are
 
-**Read `STANDING_ORDERS.md` first.** It records the owner's rules as of
-2026-11-20: the archival folders are frozen and never edited, and
-`Docs/general_wxr/` is authoritative over them because it is refreshed from
-other projects.
+**Read `STATE_OF_PLAY.md` first**, then `NEXT_STEPS.md`. `STANDING_ORDERS.md`
+records the rules of this folder and which document wins an argument.
+`DECISIONS.md` is the consolidated record of the owner's decisions (newest
+ones supersede earlier text). `WORKLOG.md` is the dated, append-only history.
+`CORRECTIONS.md` (C1–C22) and `CODE_REVIEW.md` (O1–O6) are the historical
+registers from the first session, kept because TinselAlpha's `DIVERGENCES`
+cites them; `STATE_OF_PLAY.md` §7 records what is still live.
 
-The owner's instruction is that `Docs/ClaudeCode/` and `Docs/MetaAI/` are
-**archival**: they will not be maintained. So this folder is where current
-truth goes from now on. It is deliberately **not** a rewrite of those
-documents — the goal and the decisions are settled and still correct, and
-restating them would create two copies to drift apart.
+## Authority order
 
-These notes are:
+1. **The owner's current instruction in the conversation.**
+2. **`Docs/general_wxr/`** — shared across the owner's ports and live.
+   Re-read it when it changes; a measured, game-specific exception is
+   recorded in our notes, not used to amend the general rule.
+3. **The code in `src/` / `tools/` and the binaries/logs it produces.**
+   When a doc and the built artefact disagree, the built artefact settles
+   what is actually deployed.
+4. **Archival folders** — `Docs/MetaAI/`, `Docs/ClaudeCode/`,
+   `Docs/OpenCode/TinselAlpha/`, and the pre-2026-12-03 history in this
+   folder. Read for reasoning and evidence, never edited, never assumed
+   current.
 
-- **`STANDING_ORDERS.md`** — the rules of this folder, and which document wins
-  an argument.
-- **`STATE_OF_PLAY.md`** — what is actually true today, and the evidence for
-  each line. Read this first if you want one page.
-- **`WORKLOG.md`** — dated, append-only: what changed and what it cost.
-- **`CORRECTIONS.md`** — every place the archival docs disagree with each
-  other or with the code, numbered `C1…` so later notes can cite them. The
-  most valuable file here: `Docs/general_wxr/PC_INPUT.md` (2026-11-07) is
-  **newer than every ClaudeCode document** and contradicts two of its input
-  decisions.
-- **`CODE_REVIEW.md`** — my read of `src/`, including latent defects I would
-  fix before they cost a deploy, and the list of things that are correct and
-  should not be "tidied" later.
-- **`NEXT_STEPS.md`** — the ordered work from here, with the reasoning and one
-  decision that belongs to the owner.
+## Folder map
 
-## What is not here
+| File | What it is |
+|---|---|
+| `README.md` | This page: role of the folder, authority order, truth in one paragraph |
+| `STANDING_ORDERS.md` | Binding rules for this folder and how to work |
+| **`STATE_OF_PLAY.md`** | **What is true today (2026-12-17), with evidence tags** |
+| `NEXT_STEPS.md` | Ordered work from here, with what each result means |
+| `DECISIONS.md` | Consolidated owner decisions through 2026-12-08 |
+| `WORKLOG.md` | Dated append-only history; 2026-12-17 refresh entry at the end |
+| `CORRECTIONS.md` | Historical C1–C22 register; status banner at top |
+| `CODE_REVIEW.md` | Historical O1–O6 review (2026-11-20); banner at top |
+| `QUESTIONS.md` | Answered questions / current settled points |
+| `QUESTIONS_FOR_OWNER.md` | Open owner decisions as of 2026-12-17 |
+| `NEXT_STEPS_TOOLING.MD` | Current PC-relay location and usage pointer |
 
-- The goal, the presentation-mode argument, the sync-pixel rules, the pointer
-  arbitration rules, the billboard routes. All settled and all still correct in
-  `Docs/ClaudeCode/PROJECT_OVERVIEW.md` and `PROJECT_PLAN.md`. Those two are
-  the reference documents for *design* even though they are frozen.
-- Anything derived from the game binary or its assets. The install path is
-  deliberately not recorded in this repository, and none of the game's files
-  are in it.
-- Any claim I could not source. Where I am inferring rather than reporting, the
-  text says so.
+## What is deliberately not here
 
-## The one-paragraph truth
+- The goal, the monocular argument, the sync-pixel rules and the staged design
+  plan. Those are settled and correct in `Docs/ClaudeCode/PROJECT_OVERVIEW.md`
+  and `PROJECT_PLAN.md` (frozen). This folder is for *current truth*.
+- Any game assets or the game's install path. The path is never committed; no
+  game binary or asset is in the repository.
+- Any claim I could not source. Where I am inferring, the text says so.
 
-Stage 2 and Spike S3 are **closed on a Quest 3**. `age2_x1.exe` → cnc-ddraw
-7.1.0.0 (`renderer=direct3d9`, `nonexclusive=true`) → our `d3d9.dll` → DXVK
-1.10.3 → Vulkan runs on the device, and the device log matches the desktop log
-line for line. There is no XrApi client, no sync pixel, no tabletop and no
-pointer yet — the current DLL logs, counts `Present` calls, survives device
-resets, and paints one magenta square. The next real work is Stage 4, the
-XrApi 0.5 client, and the remaining critical-path unknown is Spike S1, the
-pointer — which `PC_INPUT.md` has just made *easier* by narrowing it to a
-single acceptable route.
+## The one-paragraph truth (2026-12-17)
+
+The project is on **Milestone 6 — the tabletop that feels locked**. Stages 2,
+S3, 3 (by config on device / borderless desktop), 4 (XrApi 0.5 client), 5
+(sync pixel drawn), 6a/6b (tabletop + head-driven camera) and S2 (blit census)
+are built; **Age of Kings runs on the Quest 3 and in the PC test copy**, with
+the container resized to **1280×1024** on 2026-12-08 so the table fills the
+capture. **Age of Kings PASSED the 2026-12-18 device selftest** on
+`17E927DF…` (table up, poses, FOV `102.68×90` live, gameplay key filter
+observed, near=0.55), and the owner confirmed **default roll `-1` is correct**
+(so the staging `aoe2wxr_roll.txt=1` markers were removed). The Conquerors
+(`age2_x1`) **still died MOD ON** on that run — at the real
+`Direct3DCreate9`, before any `xr:` line — while passive booted, even with
+`XrInitAsync` in place. New build `9956F247…` (2026-12-19) moves the **XrApi
+client and idle pump start to the first `Present`** (`StartRuntimeOnce`) and
+adds a virtual yellow arrow cursor in FLAT/menu frames so 2D UI keeps a
+pointer (owner report: OS cursor invisible after returning from the table).
+Selftest `A91CE7A5…` adds `+noxr` / `+nopump` bisect rows; launcher
+`E652DBF6…` clears those markers; staged with README `323EE92C…`. PC matrix
+green on `9956F247…` (64/64 pointer both titles, 65/65 transform, 11/11 menu
+both) and desktop selftest 2/2 PASS, **but device verification of these
+changes is owed**. Checkpoint 6 ("feels locked") is not closed: the FOV fix
+may remove the rotate skew, and the intermittent "flashes back to 2D" report
+is instrumented but unexplained. The pointer write side is proven and the
+relay-copied press logic (1.5 cm armed click/drag, ground-only drag,
+700 ms/32 px double-click reuse, one hand at a time) is in code and verified
+synthetically on the PC by `tools\pc_test`; the left menu button maps to F10.
+S2 returned
+**WHOLE-FRAME at the D3D9 layer**, so billboards must use Route A/B; the
+Route B scan has mapped the sprite core and the next target is
+`scr_game::draw`'s phases. Owner-specified table menu/grips, trigger
+selection semantics, radials, hands and HUD panels are specified in
+`DECISIONS.md` and **not built**; EULA auto-accept and left-menu → F10 are
+implemented. The PC relay
+(`VD2XrAPI05`, external repo Release build) is the default test loop; the
+owner still verifies anything “done” on hardware.

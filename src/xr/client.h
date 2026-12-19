@@ -49,6 +49,13 @@ bool XrInit();
 // when socket setup runs inline on the game's init thread (2026-12-08).
 void XrInitAsync();
 
+// Best-effort clean shutdown (DLL_PROCESS_DETACH, or a clean exit): tell the
+// runtime MODE_VR=0 so it leaves immersive presentation, then remove the
+// handshake files (vr / input_version) so no stale client remains. A killed
+// process cannot run this - the self-test sends the same packet and removes
+// the files itself after terminating a game.
+void XrShutdown();
+
 // The latest state. Never null; `valid` is false until the first packet.
 const XrState& XrGetState();
 

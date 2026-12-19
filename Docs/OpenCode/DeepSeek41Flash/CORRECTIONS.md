@@ -14,6 +14,16 @@ X and later sessions should believe it.
 is shared and refreshed from other projects. C2 is the worked example and is
 **adopted**, not merely noted.
 
+> **Status 2026-12-17 — historical register, kept for citation.** This file was
+> written 2026-11-20 → 2026-12-02 and is not the current state. Current truth
+> is `STATE_OF_PLAY.md`; TinselAlpha's `DIVERGENCES.md` T1–T10 has the full
+> status mapping. Summary: still live C4, C5, C7, C10, C12, C13, C14, C15,
+> C16–C18, C19, C20, C21, C22; resolved/superseded C2a (state hook, not
+> `keybd_event`; match detection now resolution + sustained presents), C2b
+> (read channel ruled unnecessary — T4), C2c (moot while menus pass
+> `MODE_VR=0`), C11 (intro skip now posted messages to `AVIWnd32`, C12). No C9
+> exists in the original numbering; it is not renumbered.
+
 Nothing here changes the project's design. Every item is either a document
 that has fallen behind the code, or two documents that disagree and need one
 of them chosen.

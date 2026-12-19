@@ -330,4 +330,28 @@ void XrSendModes(float fovXDeg, float fovYDeg, bool vr) {
   sendto(out, msg, (int)strlen(msg), 0, (sockaddr*)&to, sizeof(to));
 }
 
+void XrShutdown() {
+  static volatile LONG once = 0;
+  if (InterlockedCompareExchange(&once, 1, 0) != 0) return;
+  const bool hadSocket = g_recv != INVALID_SOCKET;
+  if (hadSocket) {
+    // MODE_VR=0 drops the runtime out of immersive presentation back to its
+    // flat window before we disappear (observed after Run Tests: the launcher
+    // returned while the runtime was still in full PCVR mode).
+    XrSendModes(90.0f, 90.0f, false);
+  }
+  int removed = 0;
+  if (g_dir[0]) {
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\vr", g_dir);
+    if (DeleteFileA(path)) ++removed;
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\input_version", g_dir);
+    if (DeleteFileA(path)) ++removed;
+  }
+  InterlockedExchange(&g_run, 0);
+  if (hadSocket || removed)
+    Log("xr: shutdown - MODE_VR=0 sent=%d handshake files removed=%d",
+        hadSocket ? 1 : 0, removed);
+}
+
 }  // namespace wxr

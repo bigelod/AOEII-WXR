@@ -484,93 +484,13 @@ void MaintainCursorClip() {
   }
 }
 
-}  // namespace
-
-void PointerSetFrameSize(unsigned w, unsigned h) {
-  g_w = w;
-  g_h = h;
-}
-
-const PointerHit& Pointer() { return g_hit; }
-
-void PointerUpdate() {
-  // Before the pose check, deliberately: the clip has to hold even when no
-  // runtime is speaking (a PC session driven by the desktop mouse), which is
-  // exactly the case where somebody else is moving the cursor.
-  MaintainCursorClip();
-
-  const XrState& st = XrGetState();
-  if (!st.valid) {
-    ReleaseAllPresses("pose stream lost");
-    return;
-  }
-
-  // One owner at a time: a held trigger or grip holds it. Right wins if both
-  // are down, which is arbitrary but stable - and a stable owner is worth more
-  // than a perfectly fair one.
-  static int active = 1;
-  const bool rDown = Pressed(st, 18) || Pressed(st, 12);  // right trigger, grip
-  const bool lDown = Pressed(st, 7) || Pressed(st, 0);    // left trigger, grip
-  if (rDown)
-    active = 1;
-  else if (lDown)
-    active = 0;
-
-  // While a press is held, its hand owns the pointer outright: the other
-  // hand cannot steal the ray mid-press (its presses are refused in
-  // UpdatePress), and the drag keeps following the OWNING hand's ray
-  // intersection with the ground until release.
-  for (int i = 0; i < 2; ++i) {
-    if (g_press[i].held) {
-      active = g_press[i].hand;
-      break;
-    }
-  }
-
-  // Trigger (left) and grip (right) through the press machines above:
-  // armed press -> click at the press pixel, or drag if the hand travels
-  // far enough ON THE GROUND; sprite presses click only. Mapping is still
-  // the simple first pass (trigger=left, grip=right) - the owner's
-  // selection-dependent mapping needs game state we do not read yet.
-  // The table-move/radial gestures will claim grip later (slice B);
-  // until then grip's press machine is right-click with drag, like trigger.
-  UpdatePress(0, Pressed(st, 18) || Pressed(st, 7), st, active);
-  UpdatePress(1, Pressed(st, 12) || Pressed(st, 0), st, active);
-
-  // Right stick click -> idle villager (tap) or Town Center (hold).
-  //
-  // Owner's call, 2026-11-30: finding an idle villager is the more frequent
-  // action, so the SHORT press is "." (VK_OEM_PERIOD) and holding the button
-  // sends H. Both go out as real key messages (the channel proven to reach this
-  // game) plus a state pulse, because InputAPI keyboard does not reach it.
-  const int kVkIdle = VK_OEM_PERIOD;  // "." cycles idle villagers
-  static bool stickDown = false;
-  static bool stickConsumed = false;
-  static DWORD stickDownAt = 0;
-  const bool stickClick = Pressed(st, 13);
-
-  if (stickClick && !stickDown) {
-    stickDown = true;
-    stickConsumed = false;
-    stickDownAt = GetTickCount();
-  } else if (!stickClick && stickDown) {
-    stickDown = false;
-    if (!stickConsumed) {
-      KeyTap(kVkIdle);
-      KeyPulse(kVkIdle, 12);
-      Log("input: right stick tap -> idle villager");
-    }
-  }
-
-  // Held past the threshold: it is H, and the release must not also send the
-  // idle-villager key. 400 ms is long enough not to trigger on a careless tap.
-  if (stickDown && !stickConsumed && (GetTickCount() - stickDownAt) >= 400) {
-    KeyTap('H');
-    KeyPulse('H', 12);
-    stickConsumed = true;
-    Log("input: right stick hold -> H (Town Center)");
-  }
-
+// Recompute the ray/hit for `active` from THIS frame's state. Runs before the
+// press machines so a press on the frame that switches the active hand lands
+// on the new hand's fresh hit, not the previous active hand's stale pixel.
+// Returns without touching the hit when the ray misses the table (the last
+// good point is kept), and never returns out of PointerUpdate, so button
+// releases and stick clicks still process when the ray misses.
+void UpdateRayHit(int active, const XrState& st) {
   const XrPose& hand = active ? st.right : st.left;
   const TableGeom& t = Table();
 
@@ -588,7 +508,7 @@ void PointerUpdate() {
   if (!loggedRay) {
     loggedRay = true;
     LogV("pointer: ray hand=%d q=(%.3f,%.3f,%.3f,%.3f) p=(%.2f,%.2f,%.2f) "
-        "origin=(%.2f,%.2f,%.2f) dir=(%.3f,%.3f,%.3f) dist=%.3f",
+         "origin=(%.2f,%.2f,%.2f) dir=(%.3f,%.3f,%.3f) dist=%.3f",
         active, hand.q[0], hand.q[1], hand.q[2], hand.q[3], hand.p[0],
         hand.p[1], hand.p[2], origin[0], origin[1], origin[2], dir[0], dir[1],
         dir[2], dist);
@@ -600,10 +520,10 @@ void PointerUpdate() {
   const float hz = origin[2] + dir[2] * dist;
 
   // Through the table transform (table.h): the plane is still y=tableY
-  // (yaw only, never tilt), so the intersection above is unchanged; only
-  // the bounds test and UVs happen in table-local space - the frame the
-  // composite draws the quad in. One conversion, shared with the renderer,
-  // so the crosshair cannot drift from the surface it points at.
+  // (yaw only, never tilt), so the intersection above is unchanged; only the
+  // bounds test and UVs happen in table-local space - the frame the composite
+  // draws the quad in. One conversion, shared with the renderer, so the
+  // crosshair cannot drift from the surface it points at.
   const float halfW = TableHalfW(t);
   const float halfD = TableHalfD(t);
   float lx = 0.0f, lz = 0.0f;
@@ -680,6 +600,114 @@ void PointerUpdate() {
       wy2 = g_lastClickPy;
     }
     DriveGameCursor(wx2, wy2);
+  }
+}
+
+}  // namespace
+
+void PointerSetFrameSize(unsigned w, unsigned h) {
+  g_w = w;
+  g_h = h;
+}
+
+const PointerHit& Pointer() { return g_hit; }
+
+void PointerUpdate() {
+  // Before the pose check, deliberately: the clip has to hold even when no
+  // runtime is speaking (a PC session driven by the desktop mouse), which is
+  // exactly the case where somebody else is moving the cursor.
+  MaintainCursorClip();
+
+  const XrState& st = XrGetState();
+  if (!st.valid) {
+    ReleaseAllPresses("pose stream lost");
+    return;
+  }
+
+  // One owner at a time: a held trigger or grip holds it. Right wins if both
+  // are down, which is arbitrary but stable - and a stable owner is worth more
+  // than a perfectly fair one.
+  static int active = 1;
+  const bool rDown = Pressed(st, 18) || Pressed(st, 12);  // right trigger, grip
+  const bool lDown = Pressed(st, 7) || Pressed(st, 0);    // left trigger, grip
+  if (rDown)
+    active = 1;
+  else if (lDown)
+    active = 0;
+
+  // While a press is held, its hand owns the pointer outright: the other
+  // hand cannot steal the ray mid-press (its presses are refused in
+  // UpdatePress), and the drag keeps following the OWNING hand's ray
+  // intersection with the ground until release.
+  for (int i = 0; i < 2; ++i) {
+    if (g_press[i].held) {
+      active = g_press[i].hand;
+      break;
+    }
+  }
+
+  // Ray/hit for the active hand BEFORE the press machines: on the frame a
+  // trigger switches the active hand, a press must use the new hand's fresh
+  // hit, not the previous active hand's last pixel.
+  UpdateRayHit(active, st);
+
+  // Trigger (left) and grip (right) through the press machines above:
+  // armed press -> click at the press pixel, or drag if the hand travels
+  // far enough ON THE GROUND; sprite presses click only. Mapping is still
+  // the simple first pass (trigger=left, grip=right) - the owner's
+  // selection-dependent mapping needs game state we do not read yet.
+  // The table-move/radial gestures will claim grip later (slice B);
+  // until then grip's press machine is right-click with drag, like trigger.
+  UpdatePress(0, Pressed(st, 18) || Pressed(st, 7), st, active);
+  UpdatePress(1, Pressed(st, 12) || Pressed(st, 0), st, active);
+
+  // Right stick click -> idle villager (tap) or Town Center (hold).
+  //
+  // Owner's call, 2026-11-30: finding an idle villager is the more frequent
+  // action, so the SHORT press is "." (VK_OEM_PERIOD) and holding the button
+  // sends H. Both go out as real key messages (the channel proven to reach this
+  // game) plus a state pulse, because InputAPI keyboard does not reach it.
+  const int kVkIdle = VK_OEM_PERIOD;  // "." cycles idle villagers
+  static bool stickDown = false;
+  static bool stickConsumed = false;
+  static DWORD stickDownAt = 0;
+  const bool stickClick = Pressed(st, 13);
+
+  if (stickClick && !stickDown) {
+    stickDown = true;
+    stickConsumed = false;
+    stickDownAt = GetTickCount();
+  } else if (!stickClick && stickDown) {
+    stickDown = false;
+    if (!stickConsumed) {
+      KeyTap(kVkIdle);
+      KeyPulse(kVkIdle, 12);
+      Log("input: right stick tap -> idle villager");
+    }
+  }
+
+  // Held past the threshold: it is H, and the release must not also send the
+  // idle-villager key. 400 ms is long enough not to trigger on a careless tap.
+  if (stickDown && !stickConsumed && (GetTickCount() - stickDownAt) >= 400) {
+    KeyTap('H');
+    KeyPulse('H', 12);
+    stickConsumed = true;
+    Log("input: right stick hold -> H (Town Center)");
+  }
+
+  // Left menu button (index 1) -> in-game main menu. Owner decision 2026-11-30:
+  // remapped to the main menu instead of ESC. F10 opens/closes AoE2's main menu
+  // (measured on the PC 2026-12-01); send on the press edge through the same
+  // posted-key + state-pulse path as the stick hotkeys.
+  static bool menuDown = false;
+  const bool menuBtn = Pressed(st, 1);
+  if (menuBtn && !menuDown) {
+    menuDown = true;
+    KeyTap(VK_F10);
+    KeyPulse(VK_F10, 12);
+    Log("input: left menu button -> F10 (main menu)");
+  } else if (!menuBtn) {
+    menuDown = false;
   }
 }
 

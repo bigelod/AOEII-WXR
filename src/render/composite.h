@@ -40,6 +40,10 @@ void CompositeSetSource(UINT w, UINT h);
 // so no dxwrapper.ini setting is trusted or required.
 void CompositeSetWrapperScales(int scales);
 
+// Tell the runtime what angular field our current projection actually covers
+// (degrees; horizontal is derived from the vertical fov and the frame aspect).
+void CompositeGetRenderFovDeg(float* fovXDeg, float* fovYDeg);
+
 // Copy the backbuffer into the frame texture. Call ONLY on a frame the game
 // itself has just drawn - capturing on an idle frame copies our own output.
 bool CompositeCapture(IDirect3DDevice9* dev);
