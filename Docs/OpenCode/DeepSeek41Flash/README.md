@@ -1,5 +1,11 @@
 # OpenCode / DeepSeek V4.1 Flash — working notes
 
+> **Hand-over status 2026-12-28:** read `HANDOVER.md` first. It records HEAD
+> `0dd9713`, the current artefact hashes/staging, the open Conquerors MOD ON
+> blocker and new `+noxr`/`+nopump` selftest ladder, the 2026-12-19 flat virtual
+> cursor, and the exact immediate next actions. This README's historical
+> refresh text below predates it.
+
 **Refreshed 2026-12-17** at the owner's instruction, after reading in order:
 
 1. `Docs/OpenCode/TinselAlpha/` — the previous OpenCode session's work
