@@ -2291,3 +2291,11 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
 - Rebuilt DLL 7888D686B206769561C2D9CD016EC5E69161447F8DFA808D987CF9451504DA61
   (264,704 B), copied to PC test copy; status JSON parsed live at menu;
   pc_test pointer-x1 **99/99 PASS**.
+
+### 2026-12-29 16:43 — fix PNG Adler-32 checksum in VT frame dumps
+- Found PngAdler32 in VD2XrAPI05/src/main.cpp was not Adler-32 (it counted
+  bytes instead of summing running ), so dumped PNGs had invalid zlib
+  checksums and could fail to display. Fixed to RFC 1950 Adler-32 with batched
+  modulo; added known-answer checks in -selftest (Adler("Wikipedia") =
+  0x11E60398, CRC32("123456789") = 0xCBF43926). Rebuilt exe 53C27283...;
+  selftest + 	est_analysis_mode.ps1 PASS.

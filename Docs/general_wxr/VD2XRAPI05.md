@@ -283,7 +283,8 @@ second one silently gets nothing.
 ```powershell
 .\bin\x64\Release\VD2XrAPI05.exe -selftest
 # 0.4 = 32 tokens, 0.5 = 41 tokens, order PASS, precision PASS,
-# legacy tail PASS, input parsing PASS, frame request parsing: PASS, selftest: PASS
+# legacy tail PASS, input parsing PASS, frame request parsing: PASS,
+# png checksums PASS, selftest: PASS
 
 powershell -ExecutionPolicy Bypass -File .\test\sniff_xrapi.ps1
 # token count, HMD position, HMD_SYNC, flag token, per-field precision
