@@ -49,6 +49,13 @@ bool g_loggedInjection = false;
 bool g_borderValid = false;
 int g_borderHand = -1;
 float g_borderWorld[2] = {0.0f, 0.0f};
+char g_lastAction[32] = "none";
+char g_stickScroll[32] = "none";
+unsigned g_inputApiFailures = 0;
+
+void SetLastAction(const char* text) {
+  _snprintf_s(g_lastAction, sizeof(g_lastAction), _TRUNCATE, "%s", text);
+}
 
 struct TableGrab {
   bool active = false;
@@ -152,6 +159,7 @@ void UpdateStickScroll(const XrState& st) {
       wxr::KeyHold(heldY > 0 ? VK_UP : VK_DOWN, false);
       heldY = 0;
     }
+    _snprintf_s(g_stickScroll, sizeof(g_stickScroll), _TRUNCATE, "none");
   };
   if (!st.valid || AeInGame() == 0) {
     releaseHeld();
@@ -227,6 +235,10 @@ void UpdateStickScroll(const XrState& st) {
   static int loggedX = 0, loggedY = 0;
   if ((wantX != 0 || wantY != 0) &&
       (wantX != loggedX || wantY != loggedY)) {
+    _snprintf_s(g_stickScroll, sizeof(g_stickScroll), _TRUNCATE, "%s%s%s",
+                wantY > 0 ? "UP" : (wantY < 0 ? "DOWN" : ""),
+                wantX != 0 && wantY != 0 ? "+" : "",
+                wantX > 0 ? "RIGHT" : (wantX < 0 ? "LEFT" : ""));
     Log("stick: scroll %s%s%s (stick=%s x=%.2f y=%.2f mag=%.2f)",
         wantY > 0 ? "UP" : (wantY < 0 ? "DOWN" : ""),
         wantX != 0 && wantY != 0 ? "+" : "",
@@ -301,6 +313,7 @@ void SendKey(int x11) {
   to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   const bool ok = sendto(sock, msg, (int)strlen(msg), 0, (sockaddr*)&to,
                          sizeof(to)) != SOCKET_ERROR;
+  if (!ok) ++g_inputApiFailures;
   Log("inputapi: key %d %s", x11, ok ? "sent" : "FAILED");
 }
 
@@ -532,6 +545,7 @@ void SendInputApiState(bool l, bool r) {
   to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   const bool ok = sendto(sock, msg, (int)strlen(msg), 0, (sockaddr*)&to,
                          sizeof(to)) != SOCKET_ERROR;
+  if (!ok) ++g_inputApiFailures;
   Log("inputapi: buttons L=%d R=%d %s", l ? 1 : 0, r ? 1 : 0,
       ok ? "sent" : "FAILED");
 }
@@ -607,7 +621,8 @@ void ButtonUpSend(int which, int ux, int uy) {
 // A test/debug marker `aoe2wxr_selection.txt` with an integer overrides the
 // count (0 = unselected, >0 = selected) so pc_test can exercise both mappings
 // without a real skirmish.
-int GameSelectionCount() {
+int GameSelectionCount(const char** source = nullptr) {
+  if (source) *source = "game";
   char marker[MAX_PATH];
   _snprintf_s(marker, sizeof(marker), _TRUNCATE, "%s\\aoe2wxr_selection.txt",
               ModuleDir());
@@ -620,6 +635,7 @@ int GameSelectionCount() {
     CloseHandle(h);
     const int v = atoi(b);
     if (v >= 0) {
+      if (source) *source = "marker";
       static int lastLogged = -1;
       if (v != lastLogged) {
         lastLogged = v;
@@ -647,7 +663,10 @@ int GameSelectionCount() {
           "disabled for this title (keeping trigger=left, grip=right)");
     }
   }
-  if (!knownExe) return -1;
+  if (!knownExe) {
+    if (source) *source = "unmapped";
+    return -1;
+  }
   HMODULE exe = GetModuleHandleA(NULL);
   if (!exe) return 0;
   const uintptr_t slotAddr =
@@ -729,6 +748,10 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
         b.mouse = -1;
       }
     }
+    if (b.deselect) SetLastAction("DESELECT_ARMED");
+    else if (b.posted) SetLastAction(b.mouse == 1 ? "MENU_RIGHT" : "MENU_LEFT");
+    else if (which == 0) SetLastAction(b.mouse == 1 ? "GO" : "SELECT");
+    else SetLastAction("RIGHT");
     int px = 0, py = 0;
     if (!b.deselect) {
       if (!PressPixel(px, py)) {
@@ -817,10 +840,12 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
       b.dragging = false;
       const int sel = GameSelectionCount();
       if (sel > 0) {
+        SetLastAction("DESELECT");
         Log("pointer: GRIP deselect -> ESC (selection=%d)", sel);
         KeyTap(VK_ESCAPE);
         KeyPulse(VK_ESCAPE, 12);
       } else {
+        SetLastAction("DESELECT_IGNORED");
         Log("pointer: GRIP deselect ignored - nothing selected");
       }
       return;
@@ -1241,6 +1266,31 @@ const PointerHit& Pointer() { return g_hit; }
 
 bool PointerBorderVisible() { return g_grab.active || g_borderValid; }
 bool PointerTableGrabActive() { return g_grab.active; }
+
+void PointerGetStatus(PointerStatus* out) {
+  if (!out) return;
+  *out = PointerStatus();
+  out->hitValid = g_hit.valid;
+  out->surface = g_hit.surface;
+  out->hand = g_hit.hand;
+  out->px = g_hit.px;
+  out->py = g_hit.py;
+  out->u = g_hit.u;
+  out->v = g_hit.v;
+  out->world[0] = g_hit.world[0];
+  out->world[1] = g_hit.world[1];
+  out->world[2] = g_hit.world[2];
+  out->borderVisible = PointerBorderVisible();
+  out->grabActive = g_grab.active;
+  out->grabTwoHand = g_grab.twoHand;
+  out->grabHand = g_grab.hand;
+  const char* selSource = "game";
+  out->selectionCount = GameSelectionCount(&selSource);
+  out->selectionSource = selSource;
+  out->lastAction = g_lastAction;
+  out->stickScroll = g_stickScroll;
+  out->inputApiFailures = g_inputApiFailures;
+}
 
 void PointerUpdate() {
   // Before the pose check, deliberately: the clip has to hold even when no

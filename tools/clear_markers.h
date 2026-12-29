@@ -78,6 +78,7 @@ inline void DescribeSettings(const char* dir, char* out, size_t cap) {
       "aoe2wxr_spoof.txt",       // pointer spoof points
       "aoe2wxr_flat.txt",        // force the 2D control presentation
       "aoe2wxr_fullscreen.txt",  // force the full-screen fallback
+      "aoe2wxr_analysis.txt",    // opt-in mod status snapshot for analysis
   };
   if (out && cap) out[0] = 0;
   bool first = true;

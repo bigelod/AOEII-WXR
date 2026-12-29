@@ -772,6 +772,7 @@ try {
       $markerDblclick = Join-Path $exeDir 'aoe2wxr_dblclick.txt'
       $markerSelection = Join-Path $exeDir 'aoe2wxr_selection.txt'
       $markerFlat = Join-Path $exeDir 'aoe2wxr_flat.txt'
+      $markerAnalysis = Join-Path $exeDir 'aoe2wxr_analysis.txt'
       $tableFile = Join-Path $exeDir 'aoe2wxr_table.txt'
       Backup-File $markerFreerun $backupDir 'freerun.txt' $files
       Backup-File $markerVerbose $backupDir 'verbose.txt' $files
@@ -779,12 +780,13 @@ try {
       Backup-File $markerDblclick $backupDir 'dblclick.txt' $files
       Backup-File $markerSelection $backupDir 'selection.txt' $files
       Backup-File $markerFlat $backupDir 'flat.txt' $files
+      Backup-File $markerAnalysis $backupDir 'analysis.txt' $files
       Backup-File $tableFile $backupDir 'table.txt' $files
 
       # Start from clean transient state for this title. Selection stays
       # pinned to 0 by the test marker (the real skirmish may select a unit
       # from our injected clicks); tests that need a selection write 1.
-      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerFlat -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerFlat, $markerAnalysis -Force -ErrorAction SilentlyContinue
       Set-Content -LiteralPath $markerSelection -Value '0' -Encoding ASCII
       New-Item -ItemType File -Path $markerFreerun -Force | Out-Null
       New-Item -ItemType File -Path $markerVerbose -Force | Out-Null

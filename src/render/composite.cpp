@@ -3,10 +3,12 @@
 #include <windows.h>
 #include <stdio.h>
 #include <math.h>
+#include <string>
 
 #include "../log.h"
 #include "../xr/client.h"
 #include "../input/cursor_hook.h"
+#include "../input/msg_hook.h"
 #include "../input/pointer.h"
 #include "table.h"
 
@@ -614,6 +616,126 @@ void DrawHandsAndLasers(IDirect3DDevice9* dev, const XrState& st,
   dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 }
 
+// Optional machine-readable state snapshot for agentic testing. Gated by the
+// aoe2wxr_analysis.txt marker (off by default: no per-second file writes for
+// normal play). Written atomically once a second.
+void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
+  const DWORD now = GetTickCount();
+  static DWORD last = 0;
+  if (last && now - last < 1000) return;
+  last = now;
+  char marker[MAX_PATH];
+  _snprintf_s(marker, sizeof(marker), _TRUNCATE, "%s\\aoe2wxr_analysis.txt",
+              wxr::ModuleDir());
+  if (GetFileAttributesA(marker) == INVALID_FILE_ATTRIBUTES) return;
+
+  const TableGeom& t = Table();
+  PointerStatus ps;
+  PointerGetStatus(&ps);
+  int held[16] = {0};
+  const int heldCount = wxr::GetHeldKeys(held, 16);
+
+  float fwd[3] = {0.0f, 0.0f, -1.0f};
+  if (st.valid) QuatRotate(st.hmd.q, 0, 0, -1, fwd);
+  const float eye[3] = {st.hmd.p[0], st.hmd.p[1] + t.eyeHeight,
+                        -st.hmd.p[2]};
+  float ctr[3] = {0.0f, 0.0f, 0.0f};
+  TableCentre(t, ctr);
+
+  SYSTEMTIME lt = {};
+  GetLocalTime(&lt);
+  char timeBuf[64];
+  _snprintf_s(timeBuf, sizeof(timeBuf), _TRUNCATE,
+              "%04u-%02u-%02uT%02u:%02u:%02u.%03u", lt.wYear, lt.wMonth,
+              lt.wDay, lt.wHour, lt.wMinute, lt.wSecond, lt.wMilliseconds);
+  FILETIME ft = {};
+  GetSystemTimeAsFileTime(&ft);
+  const uint64_t fileTime =
+      (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+  const uint64_t unixMs = (fileTime - 116444736000000000ULL) / 10000ULL;
+
+  const char* surface = ps.surface == 1 ? "ground"
+                        : ps.surface == 2 ? "sprite"
+                                           : "none";
+  const char* buttons = (st.valid && st.buttons[0]) ? st.buttons : "";
+
+  char b[1024];
+  std::string s = "{\n";
+  _snprintf_s(b, sizeof(b), _TRUNCATE,
+              "  \"schema\": 1,\n"
+              "  \"build\": \"%s %s\",\n"
+              "  \"pid\": %lu,\n"
+              "  \"time\": \"%s\",\n"
+              "  \"unix_ms\": %llu,\n"
+              "  \"mode\": \"%s\",\n"
+              "  \"in_game\": %s,\n"
+              "  \"screen\": {\"backbuffer_w\": %u, \"backbuffer_h\": %u, "
+              "\"frame_w\": %u, \"frame_h\": %u},\n"
+              "  \"table\": {\"x\": %.3f, \"y\": %.3f, \"z\": %.3f, "
+              "\"yaw\": %.1f, \"scale\": %.3f, \"centre\": [%.3f, %.3f, %.3f], "
+              "\"w\": %.2f, \"d\": %.2f, \"near\": %.2f, \"eye_height\": %.2f, "
+              "\"fov_y\": %.1f},\n",
+              __DATE__, __TIME__, static_cast<unsigned long>(GetCurrentProcessId()),
+              timeBuf, static_cast<unsigned long long>(unixMs), mode,
+              inGame ? "true" : "false", g_bbW ? g_bbW : g_w,
+              g_bbH ? g_bbH : g_h, g_w, g_h, t.tableX, t.tableY, t.tableZ,
+              t.tableYaw, t.tableScale, ctr[0], ctr[1], ctr[2], t.tableW,
+              t.tableD, t.tableNear, t.eyeHeight, t.fovY);
+  s += b;
+  _snprintf_s(b, sizeof(b), _TRUNCATE,
+              "  \"camera\": {\"valid\": %s, \"eye\": [%.3f, %.3f, %.3f], "
+              "\"fwd\": [%.3f, %.3f, %.3f]},\n"
+              "  \"selection\": {\"count\": %d, \"source\": \"%s\"},\n"
+              "  \"pointer\": {\"hit_valid\": %s, \"surface\": \"%s\", "
+              "\"hand\": %d, \"pixel\": [%d, %d], \"uv\": [%.3f, %.3f], "
+              "\"world\": [%.3f, %.3f, %.3f], \"border_visible\": %s, "
+              "\"grab_active\": %s, \"grab_two_hand\": %s, \"grab_hand\": %d, "
+              "\"last_action\": \"%s\", \"stick_scroll\": \"%s\", "
+              "\"inputapi_failures\": %u},\n"
+              "  \"keys\": {\"held\": [",
+              st.valid ? "true" : "false", eye[0], eye[1], eye[2], fwd[0],
+              fwd[1], fwd[2], ps.selectionCount, ps.selectionSource,
+              ps.hitValid ? "true" : "false", surface, ps.hand, ps.px, ps.py,
+              ps.u, ps.v, ps.world[0], ps.world[1], ps.world[2],
+              ps.borderVisible ? "true" : "false",
+              ps.grabActive ? "true" : "false",
+              ps.grabTwoHand ? "true" : "false", ps.grabHand, ps.lastAction,
+              ps.stickScroll, ps.inputApiFailures);
+  s += b;
+  for (int i = 0; i < heldCount; ++i) {
+    if (i) s += ", ";
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%d", held[i]);
+    s += b;
+  }
+  _snprintf_s(b, sizeof(b), _TRUNCATE,
+              "]},\n"
+              "  \"xr\": {\"buttons\": \"%s\", \"frame_id\": %d}\n}\n",
+              buttons, st.frameId);
+  s += b;
+
+  const std::string path =
+      std::string(wxr::ModuleDir()) + "\\aoe2wxr_status.json";
+  const std::string tmp = path + ".tmp";
+  FILE* file = nullptr;
+  if (fopen_s(&file, tmp.c_str(), "wb") == 0 && file) {
+    const bool wrote = fwrite(s.data(), 1, s.size(), file) == s.size();
+    fclose(file);
+    if (!wrote || !MoveFileExA(tmp.c_str(), path.c_str(),
+                               MOVEFILE_REPLACE_EXISTING)) {
+      DeleteFileA(tmp.c_str());
+      return;
+    }
+  } else {
+    return;
+  }
+  static bool logged = false;
+  if (!logged) {
+    logged = true;
+    Log("status: aoe2wxr_analysis.txt present - writing aoe2wxr_status.json "
+        "once a second");
+  }
+}
+
 // The camera heartbeat, for BOTH presentations. It used to live inside the 3D
 // table branch, which meant a FLAT run logged no camera data at all - and the
 // harness rightly failed it for "no camera lines". The heartbeat is a
@@ -1175,6 +1297,12 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
 
   }
 
+  {
+    const char* presMode = forceFullscreen
+                               ? "fullscreen"
+                               : (menu ? "menu" : (flatMode ? "flat" : "table"));
+    WriteStatusIfDue(st, presMode, AeInGame() != 0);
+  }
   CameraHeartbeat(st);  // both presentations report the pose
 
   dev->SetTexture(0, NULL);

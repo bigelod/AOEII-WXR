@@ -65,4 +65,25 @@ constexpr float kTableBorderWidth = 0.15f;
 bool PointerBorderVisible();     // ring should be drawn this frame
 bool PointerTableGrabActive();   // a grip is currently moving/scaling the table
 
+// Snapshot of the pointer/input state for the optional aoe2wxr_status.json
+// (written only when the aoe2wxr_analysis.txt marker is present).
+struct PointerStatus {
+  bool hitValid = false;
+  int surface = 0;
+  int hand = -1;
+  int px = 0, py = 0;
+  float u = 0.0f, v = 0.0f;
+  float world[3] = {0.0f, 0.0f, 0.0f};
+  bool borderVisible = false;
+  bool grabActive = false;
+  bool grabTwoHand = false;
+  int grabHand = -1;
+  int selectionCount = -1;
+  const char* selectionSource = "unmapped";
+  const char* lastAction = "none";
+  const char* stickScroll = "none";
+  unsigned inputApiFailures = 0;
+};
+void PointerGetStatus(PointerStatus* out);
+
 }  // namespace wxr

@@ -46,6 +46,8 @@ void KeyPulse(int vk, int polls);
 void KeyHold(int vk, bool down);
 void KeyHoldRepeat();
 void ReleaseAllHeldKeys(const char* why);
+// Snapshot of the VK codes currently held by KeyHold. Returns the count copied.
+int GetHeldKeys(int* out, int maxCount);
 
 // Post a real key message (WM_KEYDOWN + WM_KEYUP) to the game window.
 //

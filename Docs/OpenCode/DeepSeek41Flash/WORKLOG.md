@@ -2231,3 +2231,31 @@ ativeSetFoV(HMD_FOVX, HMD_FOVY).
   (priority radial-open > moving panel/table grab > deselect). Radials not
   built yet; recorded in DECISIONS.md for when they are.
 
+
+### 2026-12-29 16:30 — analysis tooling behind -analysisMode; frame manifest/queue + mod status JSON
+- VD2XrAPI05 (src/main.cpp, rebuilt CBCC7337…):
+  - New -analysisMode [1|0|true|false] / -analysisMode=1 flag, default
+    OFF; enables InitFrameRequests/PollFrameRequest/manifest and future
+    analysis diagnostics. Off by default so normal monocular PCVR play pays
+    no frame-request polling/manifest cost.
+  - Frame requests now queue (new request during capture waits its turn), named
+    ids (
+ame= sanitized), optional duration_ms+ps, atomic PNG writes
+    (.tmp then rename), and atomic manifest.json (updated on queue/start/
+    frame/complete) with per-frame metadata: file, time/unix_ms, width/height,
+    HMD pos, pitch/yaw/roll, buttons, MODE_VR/3D, capture source, capture age.
+  - Directory only created when analysisMode on; log line says disabled when
+    off. -dump-frame single BMP unchanged.
+- Mod (src/input/pointer.*, msg_hook.*, ender/composite.cpp, build
+   AC82E2A… 264,192 B):
+  - Optional oe2wxr_status.json written atomically once a second beside the
+    DLL only when oe2wxr_analysis.txt marker exists (off by default): mode,
+    screen/frame sizes, table transform, camera, selection count/source,
+    pointer hit/border/grab/last_action/stick_scroll/InputAPI failures, held
+    keys, XR buttons/frame.
+  - oe2wxr_analysis.txt added to settings description; pc_test backs up/
+    removes it and the selection marker; pointer-x1 99/99 PASS.
+  - Verified status JSON live at the menu (mode=menu, in_game=false,
+    table offsets x=-0.08 y=1.05 near=0.85, selection source=game count=0).
+  - Note: PC test copy ddraw.dll had been renamed ddraw.dll.off (owner's
+    unmodded ESC test); restored to ddraw.dll for mod runs.

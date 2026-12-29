@@ -589,6 +589,15 @@ void ReleaseAllHeldKeys(const char* why) {
   if (any) Log("key-state: all held keys released (%s)", why ? why : "release");
 }
 
+int GetHeldKeys(int* out, int maxCount) {
+  if (!out || maxCount <= 0) return 0;
+  int n = 0;
+  for (int k = 1; k < 256 && n < maxCount; ++k) {
+    if (g_hold[k] != 0) out[n++] = k;
+  }
+  return n;
+}
+
 void KeyTap(int vk) {
   const HWND w = CursorHookGameWindow();
   if (!w) {
