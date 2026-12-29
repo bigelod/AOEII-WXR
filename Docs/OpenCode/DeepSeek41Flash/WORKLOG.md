@@ -2259,3 +2259,26 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
     table offsets x=-0.08 y=1.05 near=0.85, selection source=game count=0).
   - Note: PC test copy ddraw.dll had been renamed ddraw.dll.off (owner's
     unmodded ESC test); restored to ddraw.dll for mod runs.
+
+### 2026-12-29 16:39 — VD2XrAPI05 analysis tooling expanded (status/events/stall evidence/timeouts)
+- VD2XrAPI05 src/main.cpp, rebuilt exe D1A71C36... (copied to Release/):
+  - Request source=main|panel|menu chooses capture layer; 	imeout_ms
+    (default auto = delay + 10 s + frame intervals) marks a stuck request
+    	imeout so the queue never wedges. duration_ms alone defaults to
+    fps=10; ps derives interval_ms; no-key request files are ignored.
+  - manifest.json now records per-request 	imeout_ms/source and frames
+    captured; request parsing factored into ParseFrameRequestText and covered
+    by -selftest (rame request parsing: PASS).
+  - Once-a-second atomic status.json in analysis mode: relay state/pps/HMD
+    look/buttons/modes/haptics/VR flags/InputAPI/capture layers/frame ages/
+    stalled state/frame queue counts/controller hands.
+  - events.jsonl: request lifecycle, button down/up, InputAPI, mode/VR
+    changes, capture attach/fallback, panel close/reopen, capture stall/resume.
+  - Automatic capture-stall evidence: when WGC stops delivering a new main
+    frame for 3 s, saves stall_NN.png + stall_NN.json once per episode
+    (5 s pending drop if the main layer is not presented).
+  - Stale %TEMP%\VD2XrAPI05_<deadpid> folders cleaned on analysis-mode start.
+  - 	est/test_analysis_mode.ps1 added and PASS: verifies default-off creates
+    no folder, status/manifest/events JSON validity, 7278 mode + InputAPI event
+    reflection, stale-folder cleanup.
+  - README + Docs/general_wxr/VD2XRAPI05.md document 5.4 Agent tooling.

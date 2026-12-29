@@ -272,6 +272,7 @@ PC, with no deploy to the headset.
 | `-capture-gamma G` / `-capture-scale S` | a washed-out or too-dark capture (compositor colour handling) |
 | `-outlines` | a panel whose real size is not obvious |
 | `-dump-frame PATH` | the exact composited image, as a BMP, for measuring cursor placement |
+| `-analysisMode 1` | opt-in agent tooling: `%TEMP%\VD2XrAPI05_<pid>\` frame requests + PNG manifest, once-a-second `status.json`, `events.jsonl`, automatic capture-stall evidence (off by default) |
 | second instance | `-port-out 7873 -port-in 7279 -port-input 7729` |
 
 Do **not** run the relay and `XrAPIUDPTester` at once: both want `7872`, and the
@@ -282,7 +283,7 @@ second one silently gets nothing.
 ```powershell
 .\bin\x64\Release\VD2XrAPI05.exe -selftest
 # 0.4 = 32 tokens, 0.5 = 41 tokens, order PASS, precision PASS,
-# legacy tail PASS, input parsing PASS, selftest: PASS
+# legacy tail PASS, input parsing PASS, frame request parsing: PASS, selftest: PASS
 
 powershell -ExecutionPolicy Bypass -File .\test\sniff_xrapi.ps1
 # token count, HMD position, HMD_SYNC, flag token, per-field precision
@@ -294,6 +295,35 @@ powershell -ExecutionPolicy Bypass -File .\test\send_state.ps1 -Haptics 30 -FovX
 # haptics, MODE_VR, MODE_3D and FOV into 7278; the status line shows them
 # within a second - no headset motion required
 ```
+
+### Agent tooling (`-analysisMode`)
+
+Off by default so normal play has no automation overhead. With
+`-analysisMode 1`, the relay creates `%TEMP%\VD2XrAPI05_<pid>\`:
+
+- `request.txt` - queueable `key=value` frame requests. Keys: `frames=N`
+  (`count`), `interval_ms=M` (`interval`), `delay_ms=D` (`delay`),
+  `duration_ms=T` with `fps=F` (default 10), `name=ID`, `source=main|panel|menu`,
+  `timeout_ms=T`. Requests queue instead of cancelling each other; each frame is
+  an atomic `<name>_r<id>_<nnn>.png`.
+- `manifest.json` - atomically rewritten on queue/start/frame/complete/timeout
+  with request states `queued`/`capturing`/`complete`/`timeout` and per-frame
+  metadata: time, dimensions, HMD position, look pitch/yaw/roll, 19-button
+  string, MODE_VR/MODE_3D, capture source and capture age (ms).
+- `status.json` - atomic once-a-second relay snapshot: pps, HMD, buttons, modes,
+  hand tracking/buttons/triggers/sticks, capture layer state and frame age,
+  stalled flag, frame-queue counts and last InputAPI message.
+- `events.jsonl` - event stream: requests, button down/up, InputAPI messages,
+  mode/VR mode changes, capture attach/fallback/panel events, capture
+  stalled/resumed.
+- `stall_NN.png` + `stall_NN.json` - automatic evidence when WGC stops delivering
+  a new main-layer frame for 3 s (one snapshot per stall episode).
+
+`-no-xr -analysisMode 1` is enough to test `status.json`/`events.jsonl` and
+PID stale-folder cleanup; frame requests require a live presented session. The
+folder is deleted on clean exit, and stale dead-PID folders are removed on the
+next `-analysisMode` start. `test\test_analysis_mode.ps1` automates those
+checks (default off, JSON validity, mode/InputAPI events, stale cleanup).
 
 Two behaviours are testable with nothing but a throwaway window, which is what
 makes this loop usable while the owner is away: **close the captured game
