@@ -1,6 +1,21 @@
 # State of play – 2026-12-29 update (detail below is the 2026-12-19 refresh)
 
-**2026-12-29 (see WORKLOG for detail):**
+**2026-12-29 later (agent analysis tooling; see WORKLOG 16:30-16:45):**
+- Mod: optional `aoe2wxr_status.json` (gated by `aoe2wxr_analysis.txt`, off by
+  default) written atomically once a second with mode/in-game/screen/table/
+  camera/xr (valid, frame, age, buttons, sticks, hand positions)/selection/
+  pointer/keys; build `7888D686...` (264,704 B), PC pointer-x1 **99/99 PASS**.
+- Relay VD2XrAPI05: `-analysisMode` default off; queued frame requests with
+  `source=main|panel|menu`, `duration_ms`/`fps`, `timeout_ms`, atomic PNGs,
+  atomic `manifest.json`, once-a-second `status.json`, `events.jsonl`, capture
+  stall evidence, stale folder cleanup. Fixed PNG Adler-32 checksum bug.
+  Build `53C27283...`, selftest + `test_analysis_mode.ps1` PASS.
+- **Not yet live-PCVR-verified:** analysis frame capture/PNG/manifest metadata
+  in a real presented session and owner visual checks of hands/border/
+  selection/grip controls; device staging still older `6D18642D...`.
+- Existing docs/notes remain historical below.
+
+**Earlier 2026-12-29 items (see WORKLOG for detail):**
 - **Roll default flipped to +1** in `src/render/composite.cpp` (marker first
   byte '-' = -1 mirror). Owner report on the 9956F247 device run: with -1
   active the table rolled *with* the head. The 2026-12-19 "default -1
