@@ -2060,3 +2060,174 @@ with 1EEA0B4C. Logs copied to DeviceTest at 10:25-10:31.
   0.75) and 	able_near=0.85 (was 0.55); live reload confirmed
   	able: config loaded (eye=1.50 y=0.95 ... near=0.85 ...). Device staging
   and shipped defaults untouched.
+
+### 2026-12-29 14:01 — PCVR pitch/roll cause fixed in VD2XrAPI05 (local, uncommitted)
+- Owner report: table moves with head in pitch (gesture rotates too much, direction
+  correct) and roll on PC via VD2XrAPI; not on WinlatorXR device (AoK).
+- Cause found in relay src/main.cpp:
+  1. UpdateMonoImmersivePose sized the face-locked game quad from the OpenXR
+     **runtime** FOV (rame.fovX/Y), not the mod's rendered FOV sent in
+     HMD_STATE (g_lastFovX/Y, 102.68×90 for 1280×1024 TABLE) — the captured
+     frame is rendered at the mod's FOV, so the runtime FOV magnified the image
+     and overshot head pitch/angular motion.
+  2. LookAtQuat(centre, hmd.position) kept world up (roll-free), while the
+     owner's model/device display is a true head-fixed quad. With the PC
+     oe2wxr_roll.txt = - we added (which mirrors roll, it does not zero it)
+     and a roll-free quad the table rolled with the head. The device/display
+     convention is the mod default +1 with a head-fixed quad.
+- Fixed locally in D:\Daven Bigelow\Documents\GitHub\VD2XrAPI05\src\main.cpp:
+  mono-immersive + face-locked quad uses g_lastFovX/Y when the mod has sent
+  HMD_STATE (fallback runtime FOV until then), logs mono immersive quad: FOV
+  vs runtime; orientation is rame.hmd.orientation (true head-fixed incl.
+  roll). Removed PC oe2wxr_roll.txt in both PC folders (back to +1 default).
+  Rebuilt Release\VD2XrAPI05.exe F9EABE73EC46ACE243DD54465375E124B40CE685260FC85652CB962E51B2C12A.
+- **Blocker:** rapid relay restarts wedged Windows Graphics Capture
+  (CaptureService stuck, CreateForMonitor timed out after 8 s ... reboot
+  Windows or restart CaptureService); non-elevated shell cannot start it.
+  Needs owner reboot / admin service restart before next PCVR run.
+
+### 2026-12-29 14:04 — checked WinlatorXR-private MODE_VR roll/FOV path
+- WinlatorXR-private/app/src/main/java/com/winlator/xr/io/XrInput.java
+  (~398-416): MODE_VR=1 → isVR=true; 
+ativeSetUseVR(getVR())
+  (XrActivity.java:593: isVR && vrWindowOnTop && ...), and
+  
+ativeSetFoV(HMD_FOVX, HMD_FOVY).
+- cpp/xr/main.cpp initFrame (~481-492): CONFIG_IMMERSIVE = immersive &&
+  !xr_vr; CONFIG_VR = xr_vr; CONFIG_VIEWPORT_FOVX/Y = xr_fovx/y (mod FOV,
+  overriding the runtime FOV×FovScale set in XrRendererLockFrame).
+- cpp/xr/renderer.c 607-632: the "Get orientation without roll" block is
+  ONLY the CONFIG_IMMERSIVE (non-VR immersive) quad path, not MODE_VR.
+  MODE_VR uses CONFIG_VR → projection layer (renderer.c ~780-817) with
+  per-eye pose = InvertedViewPose[0][frame] = Projections[eye].pose
+  (renderer.c ~280: full HMD pose **including roll**) and ov =
+  CONFIG_VIEWPORT_FOVX/Y (= mod-reported FOV). So WinlatorXR MODE_VR does
+  apply head roll via the projection layer, head-fixed; owner's 50% doubt
+  resolved: roll-stripping is a different mode.
+- This confirms our relay fix (head-fixed orientation incl. roll + mod FOV)
+  matches WinlatorXR MODE_VR; PC roll marker removed, default +1 restored.
+
+### 2026-12-29 14:10 — VD2XrAPI05 no-pointer scope fixed (uncommitted)
+- Owner requirement: -no-pointer must not hide 3D pointer visuals in non-VR
+  (flat) mode, and must not block normal mouse use in 2D panel mode even when
+  the mod reports MODE_VR != 0. Only face-locked VR should block relay pointer
+  into the XrAPI game projection.
+- VD2XrAPI05/src/main.cpp GamePointerBlocked() now also requires
+  g_vrMode; flat/2D panel mode stays fully mouse-interactive even with
+  MODE_VR=1. Markers/lasers were only hidden because our launch passed
+  -no-markers; relay relaunched WITHOUT -no-markers (controller markers:
+  on). New exe 93B20B90B35DF78E98541F39BB1CE83227E7A712D1C28BA57CB3D9DF920BA165
+  (built 14:09:30).
+- Live relay PID 7800 + Conquerors PID 10204 running with
+  -game-window "Age of Empires II Expansion" -forward-input -no-pointer
+  -no-hotkeys -low-cpu (no -no-markers), PC table y=0.95 near=0.85, no roll
+  marker.
+
+### 2026-12-29 15:11 — PC-only table offset tweak (live reload)
+- Owner: table still slightly right and too low in PCVR; PC-only config updated
+  (E:\tmp\Q3Mods\Age of Empires II\age2_x1\aoe2wxr_table.txt and top-level):
+  	able_x=-0.08 (was 0, moves left), 	able_y=1.05 (was 0.95, raises),
+  	able_near=0.85 unchanged. Live reload confirmed in x1 log
+  	able: config loaded (eye=1.50 y=1.05 ... near=0.85 ... x=-0.08 ...).
+
+### 2026-12-29 15:17 — VD2XrAPI05 frame requests, look logging, capture-stall diagnostics
+- Implemented on-demand frame capture for AI/agent review in
+  VD2XrAPI05/src/main.cpp: per-process temp folder
+  `%TEMP%\VD2XrAPI05_<pid>` (logged at startup as rames: write ...
+  request.txt), write rames=N, optional interval_ms=M, delay_ms=D;
+  relay deletes request, writes rame_<req>_<n>.png (stored-deflate PNG,
+  readable by agent Read), logs each and rames: request N complete; folder
+  removed in Shutdown (clean exit). Tested one 800x600 menu frame + image read.
+- Status 1 s line now includes look=(p.. y.. r..) pitch/yaw/roll degrees from
+  HMD pose (roll formula fixed to ~0 when upright); hmd=(x,y,z) is
+  head-origin relative, not floor height.
+- Added WGC main-capture stall watchdog: logs present: main capture stalled -
+  no new WGC frame for X s / esumed after X s to separate a failed capture
+  from a game/render freeze.
+- Freeze report: game was still updating when checked (desktop screenshots
+  differed, Present frames/camera logs advancing); relay log showed repeated
+  VR/flat toggles from chord: VR toggle (grips + stick clicks) (many between
+  15:08:52 and 15:12:47); sent FORCE_VDWXR_VR,1 to restore face-locked.
+  Panel focus: SetForegroundWindow(g_panelHwnd) only with -focus-panel or
+  Ctrl+Alt+V; not on mode switch, but in flat 2D panel mode controller clicks
+  on the panel can focus it.
+- Relaunched relay PID 6628 (exe built 15:16:46) + Conquerors PID 9208;
+  PC table y=1.05, x=-0.08, near=0.85; no roll marker.
+
+### 2026-12-29 15:26 — 3D table border + border-grip table manipulation
+- New in mod (src/input/pointer.cpp/.h, src/render/table.cpp/.h,
+  src/render/composite.cpp):
+  - Border ring just outside the 3D table rectangle (kTableBorderWidth=0.15m):
+    active only in 3D table mode (AeInGame()!=0, no oe2wxr_flat.txt /
+    oe2wxr_fullscreen.txt, valid pose), hidden while any game press/drag is
+    in flight. Drawn in DrawTableBorder as semi-transparent cyan band
+    (green while grabbing).
+  - Fresh grip press while border showing starts table grab and is NOT sent to
+    game (right-click suppressed; trigger also suppressed while grab owns
+    grips). One-hand: hand position translates table (x/y/z) and wrist twist
+    yaws it; second grip while grab active scales table from hand separation
+    (clamped 0.3..3.0); releasing one hand rebases one-hand grab; releasing
+    both ends. Runtime only: TableSetTransform updates in-memory transform;
+    logs 	able: grab started/ended ... with x/y/z/yaw/scale (no file write
+    yet).
+- Build 58892C8889AB69BB3AA64C0AEC92D038AE7DD33EDB925278FE569CEBBC036D90
+  (238,592 B, built 15:20:39). Existing PC checks: pointer-x1 retry 94/94,
+  pointer-aok 94/94, menu both 11/11, transform-x1 95/95 (one pointer-x1
+  transient idle flake on first matrix run, passed on rerun).
+- Relaunched PCVR relay PID 2508 + Conquerors PID 10252 for owner test.
+
+### 2026-12-29 15:37 — owner feedback on hands/laser, yellow border, table grab controls, click semantics
+- Implemented in mod build 14D1351082F7D2FD10BC9C40CD2B54D06F054B515AF8AE6003867D7C99EAB721
+  (245,248 B, built 15:35:56):
+  - 3D hands + laser pointers drawn in composite.cpp: stylised box
+    gauntlets (red left / blue right accents, wrist cuff/palm/pointer/thumb)
+    and tapered glowing laser beams with aim dots; laser hidden while that
+    hand's grip is held. Drawn only in 3D TABLE mode.
+  - Border ring changed blue -> yellow (brighter yellow while grabbing).
+  - Table grab reworked: one-hand grab translates only (no yaw from hand
+    orientation); two-hand grab translates by midpoint, yaws from the
+    left-to-right hand line angle in XZ, and scales from hand separation.
+  - Translation gain kTableMoveGain=2.0 (6DOF movement more pronounced).
+  - PC pointer-x1 test 94/94 after change.
+- Owner click-semantics spec recorded (not built): in-game TRIGGER = select
+  until a unit is selected, then GO; GRIP = always deselect; radials:
+  TRIGGER to choose, GRIP to close panel. Needs a game selection-state source
+  (not yet read; Route A memory read) before trigger GO / deselect can be
+  correct; current code still trigger=left, grip=right-click.
+- CaptureService wedged again after force-restarting relay
+  (CaptureService_162fe2 StopPending PID 1996); needs elevated kill before
+  relaunch. Build not yet staged to device.
+
+### 2026-12-29 16:13 — selection state found in memory; trigger SELECT/GO + grip DESELECT implemented
+- Probed ge2_x1.exe with memory snapshots while alternating 0/1/2 selected units
+  (%TEMP%\aoe2_mem4, snapshots E/S1/S2, differential over repeated cycles).
+  Offsets (Conquerors 1.0c no-CD repack, verified live + stable logic):
+  - module base + 0x3A5FEC -> Player* (local human player)
+  - Player + 0x268 -> selectedUnitsCount (uint32)
+  - Player + 0x1C0 -> lastSelectedUnit; +0x1C4 -> selected unit pointers
+  - Unit + 0x36 -> isSelected (uint16); Unit + 0x0C -> owner Player*
+  - empires2.exe (AoK) offsets NOT probed: guard falls back to old
+    trigger=left / grip=right mapping for non-age2_x1 exes.
+- Mod changes (src/input/pointer.cpp, build
+  55212E6E0462C8303073DEC871B748D004B978E33B60A5836BBCE69C999DC9E0, 246,784 B):
+  - Match TRIGGER: selection count == 0 -> LEFT select (drag-select allowed);
+    count > 0 -> RIGHT "GO" (no right-button drag).
+  - Match GRIP (when not border table-grab): deselect action only; on release
+    without movement sends posted ESC + key pulse only if selection count > 0
+    (so pressing grip with nothing selected does nothing, no menu). No mouse
+    button / InputAPI message from grip in match.
+  - Menu clicks unchanged (trigger left, grip right posted). Double-click pixel
+    reuse now left-click only so GO right-clicks never snap to an earlier pixel.
+  - Test override marker oe2wxr_selection.txt (integer; added to
+    clear_markers transient list) for deterministic pc_test.
+- pc_test updated (selection marker pinned 0, trigger GO test, grip deselect
+  test, one-hand lock update, flat marker backed up/removed during tests);
+  pointer-x1 **99/99 PASS** on 55212E6E….
+- Not staged to device yet; pending PCVR/device verification.
+
+### 2026-12-29 16:15 — owner confirms ESC deselect; radial-open grip rule
+- Owner confirmed ESC deselects in unmodded AoE2 and specified: if a radial
+  menu is open, GRIP closes the radial only - no ESC and no table grab
+  (priority radial-open > moving panel/table grab > deselect). Radials not
+  built yet; recorded in DECISIONS.md for when they are.
+

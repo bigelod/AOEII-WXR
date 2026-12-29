@@ -46,6 +46,7 @@ inline int ClearStaleTestMarkers(const char* dir, char* names, size_t cap) {
       "aoe2wxr_census.txt",      // S2 census hooks (marker-gated at startup)
       "aoe2wxr_noxr.txt",        // diagnostic: skip XR client (age2_x1 bisect)
       "aoe2wxr_nopump.txt",      // diagnostic: skip idle pump (age2_x1 bisect)
+      "aoe2wxr_selection.txt",   // test override: selection count for pc_test
   };
   if (names && cap) names[0] = 0;
   int removed = 0;

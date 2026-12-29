@@ -228,3 +228,14 @@ record of what was decided; reasoning and evidence are in `WORKLOG.md` and
 
 - **Frame rate on device** — matters only once playable; measure with device
   tooling, do not build frame timing into the mod.
+
+## 2026-12-29 — click/deselect mapping and radial priority (owner)
+- In-game TRIGGER: select (left) until a unit is selected, then GO (right).
+- In-game GRIP: always deselect; implementation sends posted ESC only when
+  selection count > 0 (so an empty grip does not open the menu).
+- Radial menus (not built yet): TRIGGER chooses; GRIP closes the radial and
+  must NOT send ESC or grab the table while a radial is open. Priority remains
+  radial-open > moving panel/table grab > deselect.
+- Selection-state offsets found in ge2_x1.exe: exe base + 0x3A5FEC =>
+  Player*; Player + 0x268 = selectedUnitsCount (see WORKLOG 2026-12-29).
+  empires2.exe offsets not yet probed; fallback old mapping.

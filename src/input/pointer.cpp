@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>  // atoi, for the edge margin file
+#include <stdint.h>
 #include <math.h>
 
 #include "../log.h"
@@ -41,6 +42,30 @@ int g_lastPy = -1;
 unsigned g_w = 0;
 unsigned g_h = 0;
 bool g_loggedInjection = false;
+
+// The border ring just outside the 3D table rectangle. Aiming in it shows the
+// ring; a fresh grip press there grabs the table instead of right-clicking the
+// game. Never in menus/2D modes and never while a game press/drag is in flight.
+bool g_borderValid = false;
+int g_borderHand = -1;
+float g_borderWorld[2] = {0.0f, 0.0f};
+
+struct TableGrab {
+  bool active = false;
+  int hand = -1;        // 1 = right, 0 = left: the first grip / current owner
+  bool twoHand = false;
+  float startTableX = 0.0f;
+  float startTableY = 0.0f;
+  float startTableZ = 0.0f;
+  float startTableYaw = 0.0f;
+  float startTableScale = 1.0f;
+  float startHand[3] = {0.0f, 0.0f, 0.0f};  // one-hand translation anchor
+  float startMid[3] = {0.0f, 0.0f, 0.0f};   // two-hand midpoint anchor
+  float startLineAngle = 0.0f;              // two-hand yaw (XZ line angle)
+  float startSep = 0.0f;                    // two-hand scale (3D separation)
+};
+constexpr float kTableMoveGain = 2.0f;  // hand -> table translation multiplier
+TableGrab g_grab;
 
 // --------------------------------------------------------------- edge margin
 //
@@ -326,6 +351,9 @@ struct PressState {
   bool posted = false;  // channel chosen at press: true = posted, false = InputAPI
   bool modifier = false;  // A (right hand) / X (left hand) held with the trigger:
                           // this trigger click is a double-click (owner combo)
+  bool deselect = false;  // grip in a match: deselect (ESC), no mouse click
+  bool allowDrag = false;  // drag-select only for the left SELECT click
+  int mouse = 0;           // 0 = left, 1 = right, -1 = no mouse button
   int hand = -1;
   int surface = kSurfaceGround;
   int px = 0, py = 0;  // press pixel, clamped
@@ -509,9 +537,14 @@ void SendInputApiState(bool l, bool r) {
 }
 
 void SendButtonsInputApi() {
-  const bool l =
-      (g_press[0].held && !g_press[0].posted) || g_synthLeftDown;
-  const bool r = g_press[1].held && !g_press[1].posted;
+  bool l = g_synthLeftDown;
+  bool r = false;
+  for (int i = 0; i < 2; ++i) {
+    const PressState& b = g_press[i];
+    if (!b.held || b.posted) continue;
+    if (b.mouse == 0) l = true;
+    else if (b.mouse == 1) r = true;
+  }
   SendInputApiState(l, r);
 }
 
@@ -538,8 +571,9 @@ void PostButtonAt(bool right, bool down, int px, int py) {
 
 void ButtonDownSend(int which) {
   PressState& b = g_press[which];
+  if (b.mouse < 0) return;  // deselect action has no mouse button
   if (b.posted) {
-    PostButtonAt(which == 1, true, b.px, b.py);
+    PostButtonAt(b.mouse == 1, true, b.px, b.py);
   } else {
     SendButtonsInputApi();  // b.held is already true: message carries it
   }
@@ -547,16 +581,96 @@ void ButtonDownSend(int which) {
 
 void ButtonUpSend(int which, int ux, int uy) {
   PressState& b = g_press[which];
+  if (b.mouse < 0) return;
   if (b.posted) {
     // A posted pair inside one frame can read as no click at the menu's
     // per-frame sampling; hold the down state for at least 30 ms (the old
     // PostClickAt slept a flat 30 ms between down and up).
     const DWORD heldMs = GetTickCount() - b.downMs;
     if (heldMs < 30) Sleep(30 - heldMs);
-    PostButtonAt(which == 1, false, ux, uy);
+    PostButtonAt(b.mouse == 1, false, ux, uy);
   } else {
     SendButtonsInputApi();  // b.held is already false: message is the release
   }
+}
+
+// ------------------------------------------------------- game selection state
+//
+// AoE2 (Conquerors 1.0c no-CD repack) is not a source tree we can link against;
+// these offsets were found by memory-diffing snapshots taken with 0, 1 and 2
+// units selected (2026-12-29) and verified across game restarts:
+//   exe module base + 0x3A5FEC -> Player* of the local (human) player
+//   Player + 0x268            -> selectedUnitsCount (uint32)
+//   Player + 0x1C0            -> lastSelectedUnit
+//   Player + 0x1C4            -> selectedUnits[] pointers
+//   Unit + 0x36               -> isSelected (uint16)
+// A test/debug marker `aoe2wxr_selection.txt` with an integer overrides the
+// count (0 = unselected, >0 = selected) so pc_test can exercise both mappings
+// without a real skirmish.
+int GameSelectionCount() {
+  char marker[MAX_PATH];
+  _snprintf_s(marker, sizeof(marker), _TRUNCATE, "%s\\aoe2wxr_selection.txt",
+              ModuleDir());
+  HANDLE h = CreateFileA(marker, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    char b[32] = {0};
+    DWORD got = 0;
+    ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+    CloseHandle(h);
+    const int v = atoi(b);
+    if (v >= 0) {
+      static int lastLogged = -1;
+      if (v != lastLogged) {
+        lastLogged = v;
+        Log("selection: aoe2wxr_selection.txt override count=%d (test marker)",
+            v);
+      }
+      return v > 60 ? 60 : v;
+    }
+  }
+  // Offsets below were found in age2_x1.exe (The Conquerors 1.0c PC copy).
+  // Other executables (the base game empires2.exe) have not been probed yet;
+  // return -1 so the press mapping keeps the old safe first-pass behaviour
+  // instead of reading a random struct at the wrong offset.
+  static int knownExe = -1;
+  if (knownExe < 0) {
+    char mod[MAX_PATH] = {0};
+    if (GetModuleFileNameA(NULL, mod, MAX_PATH) > 0) {
+      CharLowerA(mod);
+      knownExe = strstr(mod, "age2_x1") != NULL ? 1 : 0;
+    } else {
+      knownExe = 0;
+    }
+    if (!knownExe) {
+      Log("selection: game exe is not age2_x1 - selection-state mapping "
+          "disabled for this title (keeping trigger=left, grip=right)");
+    }
+  }
+  if (!knownExe) return -1;
+  HMODULE exe = GetModuleHandleA(NULL);
+  if (!exe) return 0;
+  const uintptr_t slotAddr =
+      (uintptr_t)exe + 0x3A5FEC;  // Player* global in the repacked exe
+  const uint32_t player = *(const volatile uint32_t*)slotAddr;
+  if (player < 0x10000u || player >= 0x7FFF0000u) return 0;
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (!VirtualQuery((const void*)(uintptr_t)player, &mbi, sizeof(mbi))) return 0;
+  if (mbi.State != MEM_COMMIT ||
+      (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+    return 0;
+  }
+  const uintptr_t end =
+      (uintptr_t)mbi.BaseAddress + (uintptr_t)mbi.RegionSize;
+  if (end < (uintptr_t)player + 0x26Cu) return 0;
+  const uint32_t count =
+      *(const volatile uint32_t*)((uintptr_t)player + 0x268u);
+  return count <= 60u ? (int)count : 0;
+}
+
+const char* PressLabel(const PressState& b) {
+  if (b.deselect) return "GRIP";
+  return b.mouse == 1 ? "RIGHT" : "LEFT";
 }
 
 const char* SurfaceName(int s) {
@@ -567,7 +681,6 @@ const char* SurfaceName(int s) {
 // packet; `hand` is the owning hand (computed by PointerUpdate).
 void UpdatePress(int which, bool now, const XrState& st, int hand) {
   PressState& b = g_press[which];
-  const bool right = (which == 1);
   const DWORD tick = GetTickCount();
 
   if (now && !b.held && b.refused) return;  // latched refusal (see below)
@@ -582,20 +695,60 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     // still-held second trigger into a surprise click a frame later.
     if (g_press[0].held || g_press[1].held) {
       b.refused = true;
-      Log("pointer: %s press ignored - %s button already held (one click at a time)",
-          right ? "RIGHT" : "LEFT", which == 0 ? "the other" : "the other");
+      Log("pointer: %s press ignored - the other button already held (one click at a time)",
+          which == 0 ? "TRIGGER" : "GRIP");
       return;
     }
+    b.posted = (AeGameIdle() != 0);
+    b.deselect = false;
+    b.allowDrag = false;
+    int sel = 0;
+    if (b.posted) {
+      // Menus keep their existing mouse channel: trigger left, grip right.
+      b.mouse = which;
+      b.allowDrag = true;
+    } else if (which == 0) {
+      // In-game TRIGGER: select (left) until a unit is selected, then GO
+      // (right-click). Only the left SELECT click can drag-select; a GO click
+      // never becomes a right-button drag (which AoE2 uses to pan the map).
+      // sel < 0 means this exe's state is not mapped yet -> old first pass.
+      sel = GameSelectionCount();
+      b.mouse = (sel > 0) ? 1 : 0;
+      b.allowDrag = (b.mouse == 0);
+    } else {
+      // In-game GRIP: always deselect. No mouse button is sent; ESC is
+      // posted on release only if something is actually selected (so an
+      // empty grip never opens the game menu).
+      sel = GameSelectionCount();
+      if (sel < 0) {
+        // Unmapped exe: keep the old grip=right-click first pass.
+        b.mouse = 1;
+        b.allowDrag = true;
+      } else {
+        b.deselect = true;
+        b.mouse = -1;
+      }
+    }
     int px = 0, py = 0;
-    if (!PressPixel(px, py)) {
-      Log("pointer: %s press with no hit and no history - dropped",
-          right ? "RIGHT" : "LEFT");
-      return;
+    if (!b.deselect) {
+      if (!PressPixel(px, py)) {
+        Log("pointer: %s press with no hit and no history - dropped",
+            PressLabel(b));
+        return;
+      }
+    } else {
+      px = g_hit.valid ? g_hit.px : g_lastPx;
+      py = g_hit.valid ? g_hit.py : g_lastPy;
+      if (px < 0) px = 0;
+      if (py < 0) py = 0;
     }
     b.hand = hand;
     b.surface = EffectiveSurface();
     bool dbl = false;
-    if (g_haveLastClick && hand == g_lastClickHand &&
+    // Double-click pixel reuse only for a left click (SELECT); never snap a
+    // right-button GO click back to an earlier selection pixel.
+    if (!b.deselect && b.mouse == 0 && g_haveLastClick &&
+        hand == g_lastClickHand &&
         tick - g_lastClickMs <= kDoubleClickWindowMs &&
         abs(px - g_lastClickPx) <= kDoubleClickSlopPx &&
         abs(py - g_lastClickPy) <= kDoubleClickSlopPx) {
@@ -603,35 +756,43 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
       py = g_lastClickPy;
       dbl = true;
     }
-    DriveGameCursor(px, py);  // position BEFORE button (Stage 7 rule c)
+    if (!b.deselect) DriveGameCursor(px, py);  // position BEFORE button (Stage 7 rule c)
     b.px = px;
     b.py = py;
     const XrPose& hp = (hand == 0) ? st.left : st.right;
     b.handPos[0] = hp.p[0];
     b.handPos[1] = hp.p[1];
     b.handPos[2] = hp.p[2];
-    b.posted = (AeGameIdle() != 0);
     // Owner combo: A (right hand) + right trigger, X (left hand) + left
     // trigger -> double-click. Opt-in only (aoe2wxr_dblclick.txt; owner
     // 2026-12-29 does not want it as a launch default). The modifier belongs
     // to the hand that owns the pointer; a posted (menu) click never
     // synthesises a double-click.
-    b.modifier = (which == 0) && !b.posted &&
+    b.modifier = (which == 0) && !b.posted && b.mouse == 0 &&
                  (hand == 1 ? Pressed(st, 10) : Pressed(st, 8)) &&
                  ModifierDoubleClickEnabled();
     b.held = true;
     b.dragging = false;
     b.downMs = tick;
-    ButtonDownSend(which);
-    Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s%s",
-        right ? "RIGHT" : "LEFT", SurfaceName(b.surface), px, py,
-        b.posted ? "POSTED" : "INPUTAPI", dbl ? " (double-click window)" : "",
-        b.modifier ? " (double-click modifier)" : "");
+    if (!b.deselect) ButtonDownSend(which);
+    if (b.deselect) {
+      Log("pointer: GRIP deselect armed (selection=%d, pixel=(%d,%d))", sel,
+          px, py);
+    } else {
+      Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s%s%s",
+          PressLabel(b), SurfaceName(b.surface), px, py,
+          b.posted ? "POSTED" : "INPUTAPI",
+          dbl ? " (double-click window)" : "",
+          b.modifier ? " (double-click modifier)" : "",
+          (!b.posted && which == 0)
+              ? (b.mouse == 1 ? " (trigger GO)" : " (trigger SELECT)")
+              : "");
+    }
     return;
   }
 
   if (now && b.held) {
-    if (!b.dragging) {
+    if (!b.dragging && b.allowDrag) {
       const XrPose& hp = (b.hand == 0) ? st.left : st.right;
       const float dx = hp.p[0] - b.handPos[0];
       const float dy = hp.p[1] - b.handPos[1];
@@ -644,13 +805,26 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
       if (travel > kDragTravelMetres && b.surface == kSurfaceGround) {
         b.dragging = true;
         Log("pointer: %s drag started (hand travelled %.1f cm on GROUND)",
-            right ? "RIGHT" : "LEFT", travel * 100.0f);
+            PressLabel(b), travel * 100.0f);
       }
     }
     return;
   }
 
   if (!now && b.held) {
+    if (b.deselect) {
+      b.held = false;
+      b.dragging = false;
+      const int sel = GameSelectionCount();
+      if (sel > 0) {
+        Log("pointer: GRIP deselect -> ESC (selection=%d)", sel);
+        KeyTap(VK_ESCAPE);
+        KeyPulse(VK_ESCAPE, 12);
+      } else {
+        Log("pointer: GRIP deselect ignored - nothing selected");
+      }
+      return;
+    }
     int ux = b.px, uy = b.py;
     // A drag releases at the current GROUND point (updated every frame in
     // PointerUpdate, g_groundPx/Py), wherever the ray is pointing now.
@@ -665,17 +839,18 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     ButtonUpSend(which, ux, uy);
     b.dragging = false;
     if (!wasDragging) {
-      g_lastClickMs = tick;
-      g_lastClickHand = b.hand;
-      g_lastClickPx = b.px;
-      g_lastClickPy = b.py;
-      g_haveLastClick = true;
+      if (b.mouse == 0) {
+        g_lastClickMs = tick;
+        g_lastClickHand = b.hand;
+        g_lastClickPx = b.px;
+        g_lastClickPy = b.py;
+        g_haveLastClick = true;
+      }
       Log("pointer: %s click released at press pixel (%d,%d) surface=%s",
-          right ? "RIGHT" : "LEFT", b.px, b.py, SurfaceName(b.surface));
+          PressLabel(b), b.px, b.py, SurfaceName(b.surface));
       if (b.modifier && !b.posted) ScheduleDoubleClick(b.px, b.py);
     } else {
-      Log("pointer: %s drag released at (%d,%d)", right ? "RIGHT" : "LEFT",
-          ux, uy);
+      Log("pointer: %s drag released at (%d,%d)", PressLabel(b), ux, uy);
     }
   }
 }
@@ -686,7 +861,7 @@ void ReleaseAllPresses(const char* why) {
   for (int i = 0; i < 2; ++i) {
     PressState& b = g_press[i];
     if (!b.held) continue;
-    Log("pointer: releasing held %s button (%s)", i ? "RIGHT" : "LEFT", why);
+    Log("pointer: releasing held %s button (%s)", PressLabel(b), why);
     b.held = false;
     ButtonUpSend(i, b.px, b.py);
     b.dragging = false;
@@ -763,6 +938,165 @@ void MaintainCursorClip() {
   }
 }
 
+bool Table3DActive() {
+  if (AeInGame() == 0) return false;
+  char p[MAX_PATH];
+  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\aoe2wxr_flat.txt", ModuleDir());
+  if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) return false;
+  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\aoe2wxr_fullscreen.txt",
+              ModuleDir());
+  if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) return false;
+  return true;
+}
+
+void HandRoomPos(const XrPose& h, const TableGeom& t, float out[3]) {
+  out[0] = h.p[0];
+  out[1] = h.p[1] + t.eyeHeight;
+  out[2] = -h.p[2];
+}
+
+// Angle of the left-to-right hand line in the room XZ plane (two-hand yaw).
+float HandLineAngle(const XrState& st, const TableGeom& t) {
+  float l[3], r[3];
+  HandRoomPos(st.left, t, l);
+  HandRoomPos(st.right, t, r);
+  return atan2f(r[2] - l[2], r[0] - l[0]);
+}
+
+void EndTableGrab(const char* why) {
+  if (!g_grab.active) return;
+  const TableGeom& t = Table();
+  Log("table: grab ended (%s) x=%.3f y=%.3f z=%.3f yaw=%.1f scale=%.2f",
+      why, t.tableX, t.tableY, t.tableZ, t.tableYaw, t.tableScale);
+  g_grab.active = false;
+  g_grab.twoHand = false;
+  g_grab.hand = -1;
+}
+
+void RebaseTableGrab(const XrState& st) {
+  const TableGeom& t = Table();
+  g_grab.startTableX = t.tableX;
+  g_grab.startTableY = t.tableY;
+  g_grab.startTableZ = t.tableZ;
+  g_grab.startTableYaw = t.tableYaw;
+  g_grab.startTableScale = t.tableScale;
+  const XrPose& hp = g_grab.hand == 0 ? st.left : st.right;
+  HandRoomPos(hp, t, g_grab.startHand);
+}
+
+// Border-grip table manipulation. Returns true when the table grab owns the
+// grips this frame (so they must not be sent to the game as right clicks).
+bool UpdateTableGrab(const XrState& st, bool gripL, bool gripR, bool newL,
+                     bool newR) {
+  const TableGeom& t0 = Table();
+  if (!g_grab.active) {
+    if (!g_borderValid || !(newL || newR)) return false;
+    if (!Table3DActive() || !st.valid) return false;
+    // One click at a time: a game click/drag already in flight keeps the grips.
+    if (g_press[0].held || g_press[1].held) return false;
+    const int hand = newL ? 0 : 1;
+    const XrPose& hp = hand == 0 ? st.left : st.right;
+    g_grab.active = true;
+    g_grab.hand = hand;
+    g_grab.twoHand = false;
+    g_grab.startTableX = t0.tableX;
+    g_grab.startTableY = t0.tableY;
+    g_grab.startTableZ = t0.tableZ;
+    g_grab.startTableYaw = t0.tableYaw;
+    g_grab.startTableScale = t0.tableScale;
+    HandRoomPos(hp, t0, g_grab.startHand);
+    Log("table: grab started with %s grip (table x=%.3f y=%.3f z=%.3f "
+        "yaw=%.1f scale=%.2f)",
+        hand == 0 ? "left" : "right", t0.tableX, t0.tableY, t0.tableZ,
+        t0.tableYaw, t0.tableScale);
+    return true;
+  }
+
+  if (!Table3DActive() || !st.valid) {
+    EndTableGrab("left 3D table mode");
+    return false;
+  }
+  if (!gripL && !gripR) {
+    EndTableGrab("grips released");
+    return false;
+  }
+
+  // If the owning hand lets go while the other is still held, continue the
+  // one-hand drag from where the table and remaining hand are now.
+  const bool ownerDown = g_grab.hand == 0 ? gripL : gripR;
+  if (!ownerDown) {
+    g_grab.hand = g_grab.hand == 0 ? 1 : 0;
+    g_grab.twoHand = false;
+    RebaseTableGrab(st);
+  }
+
+  if (gripL && gripR && !g_grab.twoHand) {
+    float l[3], r[3];
+    HandRoomPos(st.left, t0, l);
+    HandRoomPos(st.right, t0, r);
+    const float dx = r[0] - l[0], dy = r[1] - l[1], dz = r[2] - l[2];
+    g_grab.startSep = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (g_grab.startSep < 0.05f) g_grab.startSep = 0.05f;
+    g_grab.startTableX = t0.tableX;
+    g_grab.startTableY = t0.tableY;
+    g_grab.startTableZ = t0.tableZ;
+    g_grab.startTableYaw = t0.tableYaw;
+    g_grab.startTableScale = t0.tableScale;
+    g_grab.startMid[0] = (l[0] + r[0]) * 0.5f;
+    g_grab.startMid[1] = (l[1] + r[1]) * 0.5f;
+    g_grab.startMid[2] = (l[2] + r[2]) * 0.5f;
+    g_grab.startLineAngle = atan2f(dz, dx);
+    g_grab.twoHand = true;
+    Log("table: two-hand grab started - scaling from %.2f, yaw %.1f "
+        "(hands %.1f cm apart)",
+        t0.tableScale, t0.tableYaw, g_grab.startSep * 100.0f);
+  } else if (!(gripL && gripR) && g_grab.twoHand) {
+    g_grab.twoHand = false;
+    RebaseTableGrab(st);
+    Log("table: two-hand grab ended - single-hand %s grab continues at "
+        "yaw %.1f scale %.2f",
+        g_grab.hand == 0 ? "left" : "right", Table().tableYaw,
+        Table().tableScale);
+  }
+
+  if (g_grab.twoHand) {
+    float l[3], r[3];
+    HandRoomPos(st.left, t0, l);
+    HandRoomPos(st.right, t0, r);
+    const float dx = r[0] - l[0], dy = r[1] - l[1], dz = r[2] - l[2];
+    const float sep = sqrtf(dx * dx + dy * dy + dz * dz);
+    const float newScale =
+        g_grab.startTableScale * (sep / g_grab.startSep);
+    // Yaw from the left-to-right hand line rotating in the horizontal plane;
+    // one hand alone never rotates the table (translation only).
+    float dangle = atan2f(dz, dx) - g_grab.startLineAngle;
+    while (dangle > 3.14159265f) dangle -= 6.28318531f;
+    while (dangle < -3.14159265f) dangle += 6.28318531f;
+    const float newYaw = g_grab.startTableYaw - dangle * 57.29578f;
+    const float mx = (l[0] + r[0]) * 0.5f - g_grab.startMid[0];
+    const float my = (l[1] + r[1]) * 0.5f - g_grab.startMid[1];
+    const float mz = (l[2] + r[2]) * 0.5f - g_grab.startMid[2];
+    TableSetTransform(g_grab.startTableX + mx * kTableMoveGain,
+                      g_grab.startTableY + my * kTableMoveGain,
+                      g_grab.startTableZ + mz * kTableMoveGain, newYaw,
+                      newScale);
+  } else {
+    const XrPose& hp = g_grab.hand == 0 ? st.left : st.right;
+    float cur[3];
+    HandRoomPos(hp, t0, cur);
+    const float dx = cur[0] - g_grab.startHand[0];
+    const float dy = cur[1] - g_grab.startHand[1];
+    const float dz = cur[2] - g_grab.startHand[2];
+    // One hand translates only (6DOF, amplified); rotation and scale both
+    // need the second grip.
+    TableSetTransform(g_grab.startTableX + dx * kTableMoveGain,
+                      g_grab.startTableY + dy * kTableMoveGain,
+                      g_grab.startTableZ + dz * kTableMoveGain,
+                      g_grab.startTableYaw, g_grab.startTableScale);
+  }
+  return true;
+}
+
 // Recompute the ray/hit for `active` from THIS frame's state. Runs before the
 // press machines so a press on the frame that switches the active hand lands
 // on the new hand's fresh hit, not the previous active hand's stale pixel.
@@ -770,6 +1104,7 @@ void MaintainCursorClip() {
 // good point is kept), and never returns out of PointerUpdate, so button
 // releases and stick clicks still process when the ray misses.
 void UpdateRayHit(int active, const XrState& st) {
+  g_borderValid = false;
   const XrPose& hand = active ? st.right : st.left;
   const TableGeom& t = Table();
 
@@ -809,7 +1144,20 @@ void UpdateRayHit(int active, const XrState& st) {
   TableToLocal(t, hx, hz, lx, lz);
 
   // Off the table: keep the last good point rather than snapping to an edge.
-  if (lx < -halfW || lx > halfW || lz < -halfD || lz > halfD) return;
+  // Just outside the rectangle is the border ring: visible only in 3D table
+  // mode, and hidden while a game press/drag is in flight. (Floating UI panels
+  // above the table, when added, will hit before this plane.)
+  if (lx < -halfW || lx > halfW || lz < -halfD || lz > halfD) {
+    const float bw = kTableBorderWidth;
+    if (Table3DActive() && !g_press[0].held && !g_press[1].held &&
+        fabsf(lx) <= halfW + bw && fabsf(lz) <= halfD + bw) {
+      g_borderValid = true;
+      g_borderHand = active;
+      g_borderWorld[0] = hx;
+      g_borderWorld[1] = hz;
+    }
+    return;
+  }
 
   const float u = (lx + halfW) / (2.0f * halfW);
   const float v = 0.5f - lz / (2.0f * halfD);  // v=0 is the far edge
@@ -891,6 +1239,9 @@ void PointerSetFrameSize(unsigned w, unsigned h) {
 
 const PointerHit& Pointer() { return g_hit; }
 
+bool PointerBorderVisible() { return g_grab.active || g_borderValid; }
+bool PointerTableGrabActive() { return g_grab.active; }
+
 void PointerUpdate() {
   // Before the pose check, deliberately: the clip has to hold even when no
   // runtime is speaking (a PC session driven by the desktop mouse), which is
@@ -902,12 +1253,18 @@ void PointerUpdate() {
   // and seeing the trigger go down made a right-trigger press use the stale
   // left hand (caught by the pc_test double-click check, 2026-12-29).
   const XrState st = XrGetState();
+  static bool prevGripL = false;
+  static bool prevGripR = false;
   if (!st.valid) {
+    g_borderValid = false;
+    if (g_grab.active) EndTableGrab("pose stream lost");
+    prevGripL = prevGripR = false;
     UpdateStickScroll(st);  // releases any held arrow keys
     if (g_dbl.active) CancelDoubleClick("pose stream lost");
     ReleaseAllPresses("pose stream lost");
     return;
   }
+  if (g_grab.active && !Table3DActive()) EndTableGrab("left 3D table mode");
 
   // Either thumbstick scrolls the map as held arrow keys (only in a match;
   // menus/modals release the keys). KeyHoldRepeat posts the message-queue
@@ -942,15 +1299,28 @@ void PointerUpdate() {
   // hit, not the previous active hand's last pixel.
   UpdateRayHit(active, st);
 
+  // Border-grip table manipulation: a fresh grip press while the border ring
+  // is showing grabs/moves/yaws the table (both grips scale) instead of being
+  // sent to the game as a right click.
+  const bool gripL = Pressed(st, 0);
+  const bool gripR = Pressed(st, 12);
+  const bool newGripL = gripL && !prevGripL;
+  const bool newGripR = gripR && !prevGripR;
+  const bool grabOwnsGrips =
+      UpdateTableGrab(st, gripL, gripR, newGripL, newGripR);
+  prevGripL = gripL;
+  prevGripR = gripR;
+
   // Trigger (left) and grip (right) through the press machines above:
   // armed press -> click at the press pixel, or drag if the hand travels
   // far enough ON THE GROUND; sprite presses click only. Mapping is still
   // the simple first pass (trigger=left, grip=right) - the owner's
   // selection-dependent mapping needs game state we do not read yet.
-  // The table-move/radial gestures will claim grip later (slice B);
-  // until then grip's press machine is right-click with drag, like trigger.
-  UpdatePress(0, Pressed(st, 18) || Pressed(st, 7), st, active);
-  UpdatePress(1, Pressed(st, 12) || Pressed(st, 0), st, active);
+  // While the table grab owns the grips, neither grip nor trigger goes to
+  // the game (a click at the last table pixel mid-grab would be accidental).
+  UpdatePress(0, !grabOwnsGrips && (Pressed(st, 18) || Pressed(st, 7)), st,
+              active);
+  UpdatePress(1, !grabOwnsGrips && (gripR || gripL), st, active);
 
   // A modifier double-click's second synthetic click (after its gap).
   ServiceDoubleClick();

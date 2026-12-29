@@ -338,6 +338,282 @@ bool CompositeCapture(IDirect3DDevice9* dev) {
   return true;
 }
 
+// The border ring just outside the table rectangle: visible when the ray is in
+// the border band or a border grip is currently moving/scaling the table.
+void DrawTableBorder(IDirect3DDevice9* dev, const TableGeom& t) {
+  const bool grabbing = PointerTableGrabActive();
+  const DWORD colour = grabbing ? D3DCOLOR_ARGB(130, 255, 238, 90)
+                                : D3DCOLOR_ARGB(80, 255, 210, 40);
+  const float hx = TableHalfW(t);
+  const float hd = TableHalfD(t);
+  const float bw = kTableBorderWidth;
+  const float ox = hx + bw;
+  const float od = hd + bw;
+
+  dev->SetTexture(0, NULL);
+  dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+  dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+  dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+  dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+  dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+  dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+  dev->SetFVF(kFvfC);
+
+  auto strip = [&](float x0, float z0, float x1, float z1) {
+    float w0[2], w1[2], w2[2], w3[2];
+    TableToWorld(t, x0, z0, w0[0], w0[1]);
+    TableToWorld(t, x1, z0, w1[0], w1[1]);
+    TableToWorld(t, x0, z1, w2[0], w2[1]);
+    TableToWorld(t, x1, z1, w3[0], w3[1]);
+    const VtxC v[4] = {
+        {w0[0], t.tableY, w0[1], colour},
+        {w1[0], t.tableY, w1[1], colour},
+        {w2[0], t.tableY, w2[1], colour},
+        {w3[0], t.tableY, w3[1], colour},
+    };
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(VtxC));
+  };
+  strip(-ox, -od, ox, -hd);   // near band
+  strip(-ox, hd, ox, od);     // far band
+  strip(-ox, -hd, -hx, hd);   // left band
+  strip(hx, -hd, ox, hd);     // right band
+
+  dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+  dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+}
+
+// ------------------------------------------------------------- 3D hands/laser
+bool ButtonDown(const XrState& st, int index) {
+  return index >= 0 && index < st.buttonCount && st.buttons[index] == 'T';
+}
+
+void DrawHandBox(IDirect3DDevice9* dev, const float origin[3],
+                 const float basis[3][3], const float eye[3],
+                 const float center[3], const float half[3], DWORD topColor,
+                 DWORD sideColor, DWORD accentColor) {
+  auto worldPoint = [&](float x, float y, float z, float out[3]) {
+    out[0] = origin[0] + basis[0][0] * x + basis[1][0] * y + basis[2][0] * z;
+    out[1] = origin[1] + basis[0][1] * x + basis[1][1] * y + basis[2][1] * z;
+    out[2] = origin[2] + basis[0][2] * x + basis[1][2] * y + basis[2][2] * z;
+  };
+  auto drawFace = [&](int axis, float sign, DWORD colour) {
+    // Outward normal in world space = sign * basis[axis].
+    float faceCentre[3];
+    float c[3] = {center[0], center[1], center[2]};
+    c[axis] += sign * half[axis];
+    worldPoint(c[0], c[1], c[2], faceCentre);
+    float toEye[3] = {eye[0] - faceCentre[0], eye[1] - faceCentre[1],
+                      eye[2] - faceCentre[2]};
+    const float facing = sign * (basis[axis][0] * toEye[0] +
+                                 basis[axis][1] * toEye[1] +
+                                 basis[axis][2] * toEye[2]);
+    if (facing <= 0.0f) return;  // back face of the convex box
+    const int a1 = (axis + 1) % 3;
+    const int a2 = (axis + 2) % 3;
+    VtxC v[4];
+    const float s1[2] = {-1.0f, 1.0f};
+    const float s2[2] = {-1.0f, 1.0f};
+    const float u[4] = {s1[0], s1[1], s1[0], s1[1]};
+    const float w[4] = {s2[0], s2[0], s2[1], s2[1]};
+    for (int i = 0; i < 4; ++i) {
+      float p[3] = {c[0], c[1], c[2]};
+      p[a1] += u[i] * half[a1];
+      p[a2] += w[i] * half[a2];
+      worldPoint(p[0], p[1], p[2], &v[i].x);
+      v[i].color = colour;
+    }
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(VtxC));
+  };
+  for (int axis = 0; axis < 3; ++axis) {
+    const DWORD colour =
+        (axis == 1 && half[1] > 0.015f) ? topColor
+        : (axis == 2)                  ? accentColor
+                                       : sideColor;
+    drawFace(axis, +1.0f, colour);
+    drawFace(axis, -1.0f, sideColor);
+  }
+}
+
+void DrawHandAndLaser(IDirect3DDevice9* dev, const XrPose& hp,
+                      const TableGeom& t, const float eye[3], bool isLeft,
+                      bool gripping) {
+  float origin[3] = {hp.p[0], hp.p[1] + t.eyeHeight, -hp.p[2]};
+  float basis[3][3] = {};
+  QuatRotate(hp.q, 1, 0, 0, basis[0]);
+  QuatRotate(hp.q, 0, 1, 0, basis[1]);
+  QuatRotate(hp.q, 0, 0, -1, basis[2]);
+  for (int i = 0; i < 3; ++i) {
+    basis[i][2] = -basis[i][2];
+    const float l = sqrtf(basis[i][0] * basis[i][0] +
+                          basis[i][1] * basis[i][1] +
+                          basis[i][2] * basis[i][2]);
+    if (l > 1e-5f) {
+      basis[i][0] /= l;
+      basis[i][1] /= l;
+      basis[i][2] /= l;
+    }
+  }
+  const DWORD accent =
+      isLeft ? D3DCOLOR_XRGB(255, 92, 72) : D3DCOLOR_XRGB(88, 168, 255);
+  const DWORD glow = isLeft ? D3DCOLOR_ARGB(70, 255, 92, 72)
+                            : D3DCOLOR_ARGB(70, 88, 168, 255);
+  const DWORD core = isLeft ? D3DCOLOR_ARGB(235, 255, 190, 170)
+                            : D3DCOLOR_ARGB(235, 190, 225, 255);
+  const DWORD bodyHi = D3DCOLOR_XRGB(92, 102, 120);
+  const DWORD bodyLo = D3DCOLOR_XRGB(36, 41, 52);
+  const DWORD accentDark =
+      isLeft ? D3DCOLOR_XRGB(150, 52, 42) : D3DCOLOR_XRGB(42, 92, 165);
+
+  // Laser beam to the table plane (or out into the room). Gripping hands show
+  // no beam, matching the "holding something" read.
+  if (!gripping) {
+    float dir[3] = {basis[2][0], basis[2][1], basis[2][2]};
+    float end[3];
+    bool hitTable = false;
+    if (fabsf(dir[1]) > 1e-4f) {
+      const float tt = (t.tableY - origin[1]) / dir[1];
+      if (tt > 0.0f && tt < 4.0f) {
+        const float hx = origin[0] + dir[0] * tt;
+        const float hz = origin[2] + dir[2] * tt;
+        float lx = 0.0f, lz = 0.0f;
+        TableToLocal(t, hx, hz, lx, lz);
+        if (fabsf(lx) <= TableHalfW(t) + kTableBorderWidth &&
+            fabsf(lz) <= TableHalfD(t) + kTableBorderWidth) {
+          end[0] = hx;
+          end[1] = t.tableY;
+          end[2] = hz;
+          hitTable = true;
+        }
+      }
+    }
+    if (!hitTable) {
+      end[0] = origin[0] + dir[0] * 1.8f;
+      end[1] = origin[1] + dir[1] * 1.8f;
+      end[2] = origin[2] + dir[2] * 1.8f;
+    }
+    const float sx = end[0] - origin[0];
+    const float sy = end[1] - origin[1];
+    const float sz = end[2] - origin[2];
+    const float len = sqrtf(sx * sx + sy * sy + sz * sz);
+    if (len > 1e-4f) {
+      const float dx = sx / len, dy = sy / len, dz = sz / len;
+      const float mx = (origin[0] + end[0]) * 0.5f;
+      const float my = (origin[1] + end[1]) * 0.5f;
+      const float mz = (origin[2] + end[2]) * 0.5f;
+      // Camera-facing side vector for a tapered ribbon.
+      float vx = eye[0] - mx, vy = eye[1] - my, vz = eye[2] - mz;
+      const float vl = sqrtf(vx * vx + vy * vy + vz * vz);
+      if (vl > 1e-4f) {
+        vx /= vl;
+        vy /= vl;
+        vz /= vl;
+      }
+      float sdx = dy * vz - dz * vy;
+      float sdy = dz * vx - dx * vz;
+      float sdz = dx * vy - dy * vx;
+      float sl = sqrtf(sdx * sdx + sdy * sdy + sdz * sdz);
+      if (sl < 1e-4f) {
+        sdx = 1.0f;
+        sdy = 0.0f;
+        sdz = 0.0f;
+        sl = 1.0f;
+      }
+      sdx /= sl;
+      sdy /= sl;
+      sdz /= sl;
+      auto ribbon = [&](float w0, float w1, DWORD color) {
+        VtxC v[4];
+        v[0].x = origin[0] - sdx * w0;
+        v[0].y = origin[1] - sdy * w0;
+        v[0].z = origin[2] - sdz * w0;
+        v[0].color = color;
+        v[1].x = origin[0] + sdx * w0;
+        v[1].y = origin[1] + sdy * w0;
+        v[1].z = origin[2] + sdz * w0;
+        v[1].color = color;
+        v[2].x = end[0] - sdx * w1;
+        v[2].y = end[1] - sdy * w1;
+        v[2].z = end[2] - sdz * w1;
+        v[2].color = color;
+        v[3].x = end[0] + sdx * w1;
+        v[3].y = end[1] + sdy * w1;
+        v[3].z = end[2] + sdz * w1;
+        v[3].color = color;
+        dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(VtxC));
+      };
+      ribbon(0.007f, 0.0025f, glow);
+      ribbon(0.0022f, 0.0009f, core);
+      // Glow dot at the aim point.
+      if (hitTable) {
+        float ux = -sdx, uy = -sdy, uz = -sdz;  // perpendicular in eye plane
+        float upx = dy * sdz - dz * sdy;
+        float upy = dz * sdx - dx * sdz;
+        float upz = dx * sdy - dy * sdx;
+        const float ul = sqrtf(upx * upx + upy * upy + upz * upz);
+        if (ul > 1e-4f) {
+          upx /= ul;
+          upy /= ul;
+          upz /= ul;
+        }
+        auto dot = [&](float r, DWORD color) {
+          VtxC v[4];
+          const float px[4] = {end[0] - sdx * r, end[0] + sdx * r,
+                               end[0] - sdx * r, end[0] + sdx * r};
+          const float py[4] = {end[1] - upy * r, end[1] - upy * r,
+                               end[1] + upy * r, end[1] + upy * r};
+          const float pz[4] = {end[2] - sdz * r, end[2] - sdz * r,
+                               end[2] + upz * r, end[2] + upz * r};
+          for (int i = 0; i < 4; ++i) {
+            v[i].x = px[i];
+            v[i].y = py[i];
+            v[i].z = pz[i];
+            v[i].color = color;
+          }
+          dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(VtxC));
+        };
+        dot(0.021f, glow);
+        dot(0.008f, core);
+      }
+    }
+  }
+
+  // Stylised gauntlet/controller: wrist cuff, palm body, pointer nub, thumb.
+  const float cuffC[3] = {0.0f, 0.0f, -0.072f};
+  const float cuffH[3] = {0.034f, 0.022f, 0.022f};
+  DrawHandBox(dev, origin, basis, eye, cuffC, cuffH, accent, accentDark, accent);
+  const float palmC[3] = {0.0f, 0.0f, 0.0f};
+  const float palmH[3] = {0.028f, 0.018f, 0.046f};
+  DrawHandBox(dev, origin, basis, eye, palmC, palmH, bodyHi, bodyLo, bodyHi);
+  const float tipC[3] = {0.0f, 0.0f, 0.065f};
+  const float tipH[3] = {0.013f, 0.010f, 0.020f};
+  DrawHandBox(dev, origin, basis, eye, tipC, tipH, core, accent, accent);
+  const float thumbC[3] = {isLeft ? 0.030f : -0.030f, -0.008f, 0.012f};
+  const float thumbH[3] = {0.011f, 0.009f, 0.024f};
+  DrawHandBox(dev, origin, basis, eye, thumbC, thumbH, bodyHi, bodyLo,
+              accentDark);
+}
+
+void DrawHandsAndLasers(IDirect3DDevice9* dev, const XrState& st,
+                        const TableGeom& t, const float eye[3]) {
+  if (!st.valid) return;
+  const bool leftGrip = ButtonDown(st, 0);
+  const bool rightGrip = ButtonDown(st, 12);
+  dev->SetTexture(0, NULL);
+  dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+  dev->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+  dev->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+  dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+  dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+  dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+  dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+  dev->SetFVF(kFvfC);
+  DrawHandAndLaser(dev, st.left, t, eye, true, leftGrip);
+  DrawHandAndLaser(dev, st.right, t, eye, false, rightGrip);
+  dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+  dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+}
+
 // The camera heartbeat, for BOTH presentations. It used to live inside the 3D
 // table branch, which meant a FLAT run logged no camera data at all - and the
 // harness rightly failed it for "no camera lines". The heartbeat is a
@@ -840,6 +1116,9 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
     };
     dev->SetFVF(kFvf3);
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vtx3));
+
+    if (PointerBorderVisible()) DrawTableBorder(dev, t);
+    DrawHandsAndLasers(dev, st, t, eye);
 
     // The pointer: a small yellow square lying ON the table at the ray's hit
     // point. Drawn with Z off, so it sits on top of the map rather than

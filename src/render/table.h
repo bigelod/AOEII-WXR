@@ -89,4 +89,9 @@ inline void TableToWorld(const TableGeom& t, float lx, float lz, float& wx,
 // Loads on first use and whenever the file's timestamp changes.
 const TableGeom& Table();
 
+// Live transform (border-grip manipulation). Runtime only: the config file is
+// not rewritten until an explicit Save exists.
+void TableSetTransform(float tableX, float tableY, float tableZ,
+                       float tableYawDeg, float tableScale);
+
 }  // namespace wxr

@@ -401,16 +401,31 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Add-Result 'InputAPI release wire message (all-false)' $relSent ("input messages=" + $inMsgs.Count)
   Start-Sleep -Milliseconds 800
 
-  # 2. Right click via InputAPI on the right grip.
-  Ensure-AimHit $p2x $p2y $fw $fh 'right click' | Out-Null
+  # 2. Trigger is SELECT (left) with nothing selected, GO (right) once a unit
+  #    is selected; grip is always DESELECT (ESC, no mouse button).
+  Ensure-AimHit $p2x $p2y $fw $fh 'trigger GO' | Out-Null
+  Set-Content -LiteralPath $markerSelection -Value '1' -Encoding ASCII
   $script:synth.ClearCaptures()
-  $script:synth.SetButton(12, $true)
-  $rdown = Expect-Log 'pointer: RIGHT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI' 'right grip down via INPUTAPI' 3000
+  $script:synth.SetButton(18, $true)
+  $gdown = Expect-Log 'pointer: RIGHT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI.*trigger GO' 'trigger GO right down via InputAPI' 3000
+  Add-Result 'trigger GO sends right button when a unit is selected' ([bool]$gdown) ("down=" + $(if ($gdown) { $gdown.Value } else { 'none' }))
   Start-Sleep -Milliseconds 80
   $inMsgs = $script:synth.GetInputMessages()
-  Add-Result 'InputAPI right-button press wire' ([bool]($inMsgs | Where-Object { $_ -eq 'M,false,true,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
+  Add-Result 'InputAPI trigger GO right-button press wire' ([bool]($inMsgs | Where-Object { $_ -eq 'M,false,true,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
+  $script:synth.SetButton(18, $false)
+  Expect-Log 'pointer: RIGHT click released at press pixel' 'trigger GO click release' 3000 | Out-Null
+  Start-Sleep -Milliseconds 300
+
+  # Grip with a unit selected: deselect via ESC, no mouse-button message.
+  $script:synth.ClearCaptures()
+  $script:synth.SetButton(12, $true)
+  Expect-Log 'pointer: GRIP deselect armed \(selection=1' 'grip deselect armed' 3000 | Out-Null
+  $inMsgs = $script:synth.GetInputMessages()
+  Add-Result 'grip deselect sends no InputAPI mouse press' (-not [bool]($inMsgs | Where-Object { $_ -match '^M,(true|false),true' })) ("messages=" + ($inMsgs -join '|'))
   $script:synth.SetButton(12, $false)
-  Expect-Log 'pointer: RIGHT click released at press pixel' 'right grip click release' 3000 | Out-Null
+  Expect-Log 'pointer: GRIP deselect -> ESC \(selection=1\)' 'grip deselect sends ESC' 3000 | Out-Null
+  Expect-Log 'keytap: posted key vk=0x1B' 'grip deselect posts Escape' 3000 | Out-Null
+  Set-Content -LiteralPath $markerSelection -Value '0' -Encoding ASCII
   Start-Sleep -Milliseconds 800
 
   # 3. Jitter inside 1.5 cm stays a click at the press pixel (no drag).
@@ -504,20 +519,22 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Expect-Log 'pointer: LEFT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI' 'one-hand lock: trigger down' 3000 | Out-Null
   Start-Sleep -Milliseconds 80
   $script:synth.SetButton(12, $true)
-  $ref = Expect-Log 'pointer: RIGHT press ignored - .*one click at a time' 'one-hand lock: second press refused' 3000
+  $ref = Expect-Log 'pointer: GRIP press ignored - .*one click at a time' 'one-hand lock: second press refused' 3000
   $posAfterRefuse = $script:logPos
   Start-Sleep -Milliseconds 80
   $script:synth.SetButton(18, $false)
   Expect-Log 'pointer: LEFT click released at press pixel' 'one-hand lock: trigger release still works' 3000 | Out-Null
   Start-Sleep -Milliseconds 120
-  $seenRight = [bool](Read-LogSlice $posAfterRefuse $script:logPos) -match 'RIGHT down'
-  Add-Result 'refused grip stays off while trigger released' (-not $seenRight) ("rightDownSeen=$seenRight")
+  $seenRight = [bool](Read-LogSlice $posAfterRefuse $script:logPos) -match 'GRIP deselect armed|RIGHT down'
+  Add-Result 'refused grip stays off while trigger released' (-not $seenRight) ("gripActionSeen=$seenRight")
   $script:synth.SetButton(12, $false)
   Start-Sleep -Milliseconds 160
+  Set-Content -LiteralPath $markerSelection -Value '1' -Encoding ASCII
   $script:synth.SetButton(12, $true)
-  Expect-Log 'pointer: RIGHT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI' 'one-hand lock: re-press after release works' 3000 | Out-Null
+  Expect-Log 'pointer: GRIP deselect armed \(selection=1' 'one-hand lock: re-press after release works' 3000 | Out-Null
   $script:synth.SetButton(12, $false)
-  Expect-Log 'pointer: RIGHT click released at press pixel' 'one-hand lock: re-press release' 3000 | Out-Null
+  Expect-Log 'pointer: GRIP deselect -> ESC \(selection=1\)' 'one-hand lock: re-press release' 3000 | Out-Null
+  Set-Content -LiteralPath $markerSelection -Value '0' -Encoding ASCII
   Start-Sleep -Milliseconds 800
 
   # 8. Right stick click: tap '.' vs hold H (>= 400 ms).
@@ -753,15 +770,22 @@ try {
       $markerVerbose = Join-Path $exeDir 'aoe2wxr_verbose.txt'
       $markerClicks = Join-Path $exeDir 'aoe2wxr_clicks.txt'
       $markerDblclick = Join-Path $exeDir 'aoe2wxr_dblclick.txt'
+      $markerSelection = Join-Path $exeDir 'aoe2wxr_selection.txt'
+      $markerFlat = Join-Path $exeDir 'aoe2wxr_flat.txt'
       $tableFile = Join-Path $exeDir 'aoe2wxr_table.txt'
       Backup-File $markerFreerun $backupDir 'freerun.txt' $files
       Backup-File $markerVerbose $backupDir 'verbose.txt' $files
       Backup-File $markerClicks $backupDir 'clicks.txt' $files
       Backup-File $markerDblclick $backupDir 'dblclick.txt' $files
+      Backup-File $markerSelection $backupDir 'selection.txt' $files
+      Backup-File $markerFlat $backupDir 'flat.txt' $files
       Backup-File $tableFile $backupDir 'table.txt' $files
 
-      # Start from clean transient state for this title.
-      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick -Force -ErrorAction SilentlyContinue
+      # Start from clean transient state for this title. Selection stays
+      # pinned to 0 by the test marker (the real skirmish may select a unit
+      # from our injected clicks); tests that need a selection write 1.
+      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerFlat -Force -ErrorAction SilentlyContinue
+      Set-Content -LiteralPath $markerSelection -Value '0' -Encoding ASCII
       New-Item -ItemType File -Path $markerFreerun -Force | Out-Null
       New-Item -ItemType File -Path $markerVerbose -Force | Out-Null
       if ($Scenario -eq 'pointer') {

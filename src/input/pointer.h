@@ -59,4 +59,10 @@ const PointerHit& Pointer();
 // when the texture is (re)created.
 void PointerSetFrameSize(unsigned w, unsigned h);
 
+// The ring just outside the table rectangle (3D table only) where a grip grabs
+// the table instead of being sent to the game as a right click.
+constexpr float kTableBorderWidth = 0.15f;
+bool PointerBorderVisible();     // ring should be drawn this frame
+bool PointerTableGrabActive();   // a grip is currently moving/scaling the table
+
 }  // namespace wxr

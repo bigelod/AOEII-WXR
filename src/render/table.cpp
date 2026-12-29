@@ -125,4 +125,17 @@ const TableGeom& Table() {
   return g_table;
 }
 
+void TableSetTransform(float tableX, float tableY, float tableZ,
+                       float tableYawDeg, float tableScale) {
+  if (!g_loaded) Table();
+  g_table.tableX = tableX;
+  g_table.tableY = tableY;
+  g_table.tableZ = tableZ;
+  while (tableYawDeg > 180.0f) tableYawDeg -= 360.0f;
+  while (tableYawDeg < -180.0f) tableYawDeg += 360.0f;
+  g_table.tableYaw = tableYawDeg;
+  g_table.tableScale =
+      tableScale < 0.3f ? 0.3f : (tableScale > 3.0f ? 3.0f : tableScale);
+}
+
 }  // namespace wxr
