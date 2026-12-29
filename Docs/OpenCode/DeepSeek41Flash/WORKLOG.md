@@ -2282,3 +2282,12 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
     no folder, status/manifest/events JSON validity, 7278 mode + InputAPI event
     reflection, stale-folder cleanup.
   - README + Docs/general_wxr/VD2XRAPI05.md document 5.4 Agent tooling.
+
+### 2026-12-29 16:42 — mod status.json XR snapshot fields
+- src/render/composite.cpp: oe2wxr_status.json xr now carries
+  alid, rame_id, packet_age_ms, uttons, stick_left/right,
+  left_pos/ight_pos plus existing camera/table/pointer/keys/selection.
+  Still gated behind oe2wxr_analysis.txt and atomic once a second.
+- Rebuilt DLL 7888D686B206769561C2D9CD016EC5E69161447F8DFA808D987CF9451504DA61
+  (264,704 B), copied to PC test copy; status JSON parsed live at menu;
+  pc_test pointer-x1 **99/99 PASS**.

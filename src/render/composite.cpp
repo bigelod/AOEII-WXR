@@ -658,6 +658,9 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
                         : ps.surface == 2 ? "sprite"
                                            : "none";
   const char* buttons = (st.valid && st.buttons[0]) ? st.buttons : "";
+  const long packetAge =
+      st.valid && st.lastPacketMs ? static_cast<long>(now - st.lastPacketMs)
+                                  : -1L;
 
   char b[1024];
   std::string s = "{\n";
@@ -685,6 +688,11 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
   _snprintf_s(b, sizeof(b), _TRUNCATE,
               "  \"camera\": {\"valid\": %s, \"eye\": [%.3f, %.3f, %.3f], "
               "\"fwd\": [%.3f, %.3f, %.3f]},\n"
+              "  \"xr\": {\"valid\": %s, \"frame_id\": %d, "
+              "\"packet_age_ms\": %ld, \"buttons\": \"%s\", "
+              "\"stick_left\": [%.2f, %.2f], \"stick_right\": [%.2f, %.2f], "
+              "\"left_pos\": [%.3f, %.3f, %.3f], "
+              "\"right_pos\": [%.3f, %.3f, %.3f]},\n"
               "  \"selection\": {\"count\": %d, \"source\": \"%s\"},\n"
               "  \"pointer\": {\"hit_valid\": %s, \"surface\": \"%s\", "
               "\"hand\": %d, \"pixel\": [%d, %d], \"uv\": [%.3f, %.3f], "
@@ -694,7 +702,11 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               "\"inputapi_failures\": %u},\n"
               "  \"keys\": {\"held\": [",
               st.valid ? "true" : "false", eye[0], eye[1], eye[2], fwd[0],
-              fwd[1], fwd[2], ps.selectionCount, ps.selectionSource,
+              fwd[1], fwd[2], st.valid ? "true" : "false", st.frameId,
+              packetAge, buttons, st.stickLeft[0], st.stickLeft[1],
+              st.stickRight[0], st.stickRight[1], st.left.p[0], st.left.p[1],
+              st.left.p[2], st.right.p[0], st.right.p[1], st.right.p[2],
+              ps.selectionCount, ps.selectionSource,
               ps.hitValid ? "true" : "false", surface, ps.hand, ps.px, ps.py,
               ps.u, ps.v, ps.world[0], ps.world[1], ps.world[2],
               ps.borderVisible ? "true" : "false",
@@ -707,10 +719,7 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
     _snprintf_s(b, sizeof(b), _TRUNCATE, "%d", held[i]);
     s += b;
   }
-  _snprintf_s(b, sizeof(b), _TRUNCATE,
-              "]},\n"
-              "  \"xr\": {\"buttons\": \"%s\", \"frame_id\": %d}\n}\n",
-              buttons, st.frameId);
+  _snprintf_s(b, sizeof(b), _TRUNCATE, "]}\n}\n");
   s += b;
 
   const std::string path =
