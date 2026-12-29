@@ -36,16 +36,18 @@ namespace {
 #define IDC_STATEBLOCK 1006
 #define IDC_SPOOF 1007
 #define IDC_RUNTESTS 1008
-#define IDC_ROLLPLUS 1009
+#define IDC_ROLLMIRROR 1009
 #define IDC_STATUS 1100
+#define kSelftestTimer 1
 
 char g_root[MAX_PATH] = {0};
+HANDLE g_testProcess = NULL;  // self-test process while Run Tests is active
 HWND g_status = NULL;
 HWND g_unmoddedBox = NULL;
 HWND g_verboseBox = NULL;
 HWND g_stateBlockBox = NULL;
 HWND g_spoofBox = NULL;
-HWND g_rollPlusBox = NULL;
+HWND g_rollMirrorBox = NULL;
 
 struct Target {
   const char* label;
@@ -250,17 +252,19 @@ void EnsureDxwrapperIni(const char* dir) {
   Log("dxwrapper.ini: recreated in %s", dir);
 }
 
-// Table roll sign: composite.dll's default is -1 (XOPS); aoe2wxr_roll.txt
-// whose first byte is '-' gives -1, anything else gives +1. The launcher's
-// checkbox is the on-headset alternative to editing that text file: unchecked
-// removes the marker (code default -1), checked writes "1" (roll +1) in BOTH
-// title folders so Run Tests and either title button use the chosen sign.
-bool IsRollPlusSelected() {
-  return g_rollPlusBox &&
-         SendMessageA(g_rollPlusBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
+// Table roll sign: composite.dll's default is +1 (the camera takes the head's
+// own up vector, so the table stays level when the head rolls).
+// aoe2wxr_roll.txt whose first byte is '-' gives -1 (mirrors the roll about
+// the view axis), anything else gives +1. The launcher's checkbox is the
+// on-headset alternative to editing that text file: unchecked removes the
+// marker (code default +1), checked writes "-1" in BOTH title folders so Run
+// Tests and either title button use the chosen sign.
+bool IsRollMirrorSelected() {
+  return g_rollMirrorBox &&
+         SendMessageA(g_rollMirrorBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
-bool ExistingRollPlus() {
+bool ExistingRollMirror() {
   char dirs[2][MAX_PATH];
   _snprintf_s(dirs[0], sizeof(dirs[0]), _TRUNCATE, "%s", g_root);
   _snprintf_s(dirs[1], sizeof(dirs[1]), _TRUNCATE, "%s\\age2_x1", g_root);
@@ -275,32 +279,32 @@ bool ExistingRollPlus() {
     ReadFile(h, b, sizeof(b) - 1, &got, NULL);
     CloseHandle(h);
     // Same first-byte rule as src/render/composite.cpp: '-' -> -1, else +1.
-    return b[0] != '-';
+    return b[0] == '-';
   }
-  return false;  // no marker = code default -1
+  return false;  // no marker = code default +1
 }
 
-void ApplyRollSign(bool plus) {
+void ApplyRollSign(bool mirror) {
   char dirs[2][MAX_PATH];
   _snprintf_s(dirs[0], sizeof(dirs[0]), _TRUNCATE, "%s", g_root);
   _snprintf_s(dirs[1], sizeof(dirs[1]), _TRUNCATE, "%s\\age2_x1", g_root);
   for (int i = 0; i < 2; ++i) {
     char path[MAX_PATH];
     _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\aoe2wxr_roll.txt", dirs[i]);
-    if (plus) {
+    if (mirror) {
       HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
       if (h != INVALID_HANDLE_VALUE) {
         DWORD n = 0;
-        WriteFile(h, "1\r\n", 3, &n, NULL);
+        WriteFile(h, "-1\r\n", 4, &n, NULL);
         CloseHandle(h);
-        Log("roll: +1 (aoe2wxr_roll.txt=1) written in '%s'", dirs[i]);
+        Log("roll: -1 (mirror, aoe2wxr_roll.txt written) in '%s'", dirs[i]);
       } else {
         Log("roll: could not write %s err=%lu", path, GetLastError());
       }
     } else {
       const bool removed = DeleteFileA(path) != FALSE;
-      Log("roll: default -1 (marker %s) in '%s'",
+      Log("roll: default +1 (marker %s) in '%s'",
           removed ? "removed" : "absent", dirs[i]);
     }
   }
@@ -332,7 +336,7 @@ void Launch(int index, HWND wnd) {
 
   const bool unmodded =
       g_unmoddedBox && SendMessageA(g_unmoddedBox, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  ApplyRollSign(IsRollPlusSelected());
+  ApplyRollSign(IsRollMirrorSelected());
   MoveModFiles(dir, unmodded);
   EnsureDxwrapperIni(dir);
 
@@ -377,6 +381,60 @@ void Launch(int index, HWND wnd) {
   DestroyWindow(wnd);
 }
 
+// ------------------------------------------------------- self-test popup
+//
+// The self-test writes test_finished.txt beside itself as its last act. The
+// launcher polls for it once a second (and watches the process handle so a
+// crash cannot leave the popup silently pending), reads it, deletes it and
+// shows the result in a message box.
+
+void CloseTestProcess() {
+  if (g_testProcess) {
+    CloseHandle(g_testProcess);
+    g_testProcess = NULL;
+  }
+}
+
+void PollSelfTestFinished(HWND hwnd) {
+  char path[MAX_PATH];
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\test_finished.txt", g_root);
+  if (FileExists(path)) {
+    char text[2048] = {0};
+    DWORD got = 0;
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+      ReadFile(h, text, sizeof(text) - 1, &got, NULL);
+      CloseHandle(h);
+    }
+    // The writer closes before the launcher reads; a zero-byte read is the
+    // brief window between create and write - wait for the next tick.
+    if (got == 0) return;
+    DeleteFileA(path);
+    CloseTestProcess();
+    KillTimer(hwnd, kSelftestTimer);
+    Log("selftest: finished signal read (%lu bytes) - popup shown", got);
+    SetStatus("Self test finished.");
+    MessageBoxA(hwnd, text, "AOEII-WXR Self Test",
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+    return;
+  }
+  // No file: if the test process is already gone, it ended without reporting.
+  if (g_testProcess &&
+      WaitForSingleObject(g_testProcess, 0) == WAIT_OBJECT_0) {
+    CloseTestProcess();
+    KillTimer(hwnd, kSelftestTimer);
+    Log("selftest: process ended without test_finished.txt - reporting failure");
+    SetStatus("Self test ended without a report.");
+    MessageBoxA(hwnd,
+                "The self test process ended without writing a report.\r\n"
+                "Check aoe2wxr_launcher.log and the game log.",
+                "AOEII-WXR Self Test",
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+  }
+}
+
 // ---------------------------------------------------------------- window
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -385,19 +443,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       switch (LOWORD(wp)) {
         case IDC_TITLE_AOK: Launch(0, hwnd); return 0;
         case IDC_TITLE_X1: Launch(1, hwnd); return 0;
-        case IDC_ROLLPLUS: {
+        case IDC_ROLLMIRROR: {
           if (HIWORD(wp) == BN_CLICKED) {
             Log("roll: launcher choice -> %s",
-                IsRollPlusSelected() ? "+1 (alternate)"
-                                     : "-1 (default, XOPS)");
+                IsRollMirrorSelected() ? "-1 (mirror)"
+                                       : "+1 (default)");
           }
           return 0;
         }
         case IDC_RUNTESTS: {
-          // Runs the separate self-test exe. It shows its own warning dialog
-          // with No as the default, so this button cannot start a loop by
-          // accident either.
-          ApplyRollSign(IsRollPlusSelected());
+          // Runs the separate self-test exe. No dialogs from the test itself;
+          // the launcher polls for test_finished.txt and pops the result.
+          if (g_testProcess &&
+              WaitForSingleObject(g_testProcess, 0) == WAIT_TIMEOUT) {
+            Log("selftest: already running - ignoring Run Tests");
+            SetStatus("Self test already running...");
+            return 0;
+          }
+          CloseTestProcess();
+          ApplyRollSign(IsRollMirrorSelected());
           char exe[MAX_PATH];
           _snprintf_s(exe, sizeof(exe), _TRUNCATE,
                       "%s\\aoe2wxr_selftest.exe", g_root);
@@ -406,6 +470,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetStatus("Self test exe not found beside the launcher.");
             return 0;
           }
+          // A stale signal from an earlier run must never fire for this one.
+          char finished[MAX_PATH];
+          _snprintf_s(finished, sizeof(finished), _TRUNCATE,
+                      "%s\\test_finished.txt", g_root);
+          DeleteFileA(finished);
           STARTUPINFOA si;
           ZeroMemory(&si, sizeof(si));
           si.cb = sizeof(si);
@@ -413,17 +482,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           ZeroMemory(&pi, sizeof(pi));
           if (CreateProcessA(exe, NULL, NULL, NULL, FALSE, 0, NULL, g_root, &si,
                              &pi)) {
-            Log("selftest: launched");
+            Log("selftest: launched - polling for test_finished.txt");
             CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+            g_testProcess = pi.hProcess;
+            SetTimer(hwnd, kSelftestTimer, 1000, NULL);
+            SetStatus("Self test running...");
           } else {
             Log("selftest: failed to start err=%lu", GetLastError());
+            SetStatus("Could not start the self test.");
           }
           return 0;
         }
         case IDC_QUIT: DestroyWindow(hwnd); return 0;
         default: return 0;
       }
+    case WM_TIMER:
+      if (wp == kSelftestTimer) {
+        PollSelfTestFinished(hwnd);
+        return 0;
+      }
+      return DefWindowProcA(hwnd, msg, wp, lp);
     case WM_DRAWITEM: {
       const DRAWITEMSTRUCT* d = (const DRAWITEMSTRUCT*)lp;
       if (!d) return 0;
@@ -446,6 +524,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return TRUE;
     }
     case WM_DESTROY:
+      CloseTestProcess();
       PostQuitMessage(0);
       return 0;
     default:
@@ -552,15 +631,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
       hwnd, (HMENU)IDC_UNMODDED, inst, NULL);
   SendMessageA(g_unmoddedBox, WM_SETFONT, (WPARAM)font, TRUE);
 
-  g_rollPlusBox = CreateWindowA(
-      "BUTTON", "Table roll: flip sign to +1  (unchecked = default -1)",
+  g_rollMirrorBox = CreateWindowA(
+      "BUTTON", "Table roll: mirror to -1  (unchecked = default +1)",
       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 20, 202, 500, 28,
-      hwnd, (HMENU)IDC_ROLLPLUS, inst, NULL);
-  SendMessageA(g_rollPlusBox, WM_SETFONT, (WPARAM)font, TRUE);
-  if (ExistingRollPlus()) SendMessageA(g_rollPlusBox, BM_SETCHECK, BST_CHECKED, 0);
+      hwnd, (HMENU)IDC_ROLLMIRROR, inst, NULL);
+  SendMessageA(g_rollMirrorBox, WM_SETFONT, (WPARAM)font, TRUE);
+  if (ExistingRollMirror()) SendMessageA(g_rollMirrorBox, BM_SETCHECK, BST_CHECKED, 0);
   Log("roll: launcher checkbox initial=%s (existing marker %s)",
-      IsRollPlusSelected() ? "+1" : "-1",
-      IsRollPlusSelected() ? "present as +1" : "absent or -1");
+      IsRollMirrorSelected() ? "-1" : "+1",
+      IsRollMirrorSelected() ? "present as -1" : "absent or +1");
 
   HWND runTests = CreateWindowA(
       "BUTTON", "Run Tests",

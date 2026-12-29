@@ -35,6 +35,38 @@ namespace {
 
 HMODULE g_self = NULL;
 HMODULE g_real = NULL;
+void* g_mainBase = NULL;  // recorded in DllMain for the crash filter
+
+// Last-chance diagnostics: a crashing game on device gives a log ending
+// mid-line, which says nothing about WHERE it died. Log the exception code,
+// address and its offset from the game EXE and from this DLL (whichever is
+// meaningful), plus the first two parameters (for an access violation:
+// 0=read/write, 1=the faulting address). No loader calls inside the handler:
+// the crash could have happened while a lock was held. Returns
+// EXCEPTION_CONTINUE_SEARCH so the process dies exactly as before.
+LONG WINAPI CrashExceptionFilter(EXCEPTION_POINTERS* ep) {
+  const EXCEPTION_RECORD* er = ep ? ep->ExceptionRecord : NULL;
+  const void* addr = er ? er->ExceptionAddress : NULL;
+  char line[512];
+  _snprintf_s(
+      line, sizeof(line), _TRUNCATE,
+      "[crash] unhandled code=0x%08lx addr=%p tid=%lu "
+      "main=%p rva_main=0x%08lx self=%p rva_self=0x%08lx "
+      "info0=%lu info1=%p\r\n",
+      er ? (unsigned long)er->ExceptionCode : 0ul, addr, GetCurrentThreadId(),
+      g_mainBase,
+      (unsigned long)((const BYTE*)addr - (const BYTE*)g_mainBase),
+      (void*)g_self,
+      (unsigned long)((const BYTE*)addr - (const BYTE*)g_self),
+      (er && er->NumberParameters > 0)
+          ? (unsigned long)er->ExceptionInformation[0]
+          : 0ul,
+      (er && er->NumberParameters > 1)
+          ? (void*)(ULONG_PTR)er->ExceptionInformation[1]
+          : NULL);
+  wxr::LogCrash(line);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
 
 // --- vtable indices. Stable across the whole life of D3D9; counted from the
 // three IUnknown slots. Recorded here so nobody re-derives them, the way
@@ -821,7 +853,9 @@ DWORD PumpPeriod() {
 }
 
 DWORD WINAPI IdlePresentThread(LPVOID) {
+  wxr::Log("idle: pump thread entered (tid=%lu)", GetCurrentThreadId());
   timeBeginPeriod(1);  // 1 ms timer resolution, or Sleep(1) is a lie
+  wxr::Log("idle: pump timer resolution set");
   // ~70 Hz. The point is not frame rate; it is that the table follows the head
   // while the game is doing nothing at all.
   //
@@ -923,14 +957,20 @@ void StartRuntimeOnce() {
   static volatile LONG started = 0;
   if (InterlockedCompareExchange(&started, 1, 0) != 0) return;
   if (g_passive) return;
-  if (g_noxr)
+  if (g_noxr) {
     wxr::Log("runtime: XR client skipped (aoe2wxr_noxr.txt)");
-  else
+  } else {
+    wxr::Log("runtime: XrInitAsync ->");
     wxr::XrInitAsync();
-  if (g_nopump)
+    wxr::Log("runtime: XrInitAsync returned");
+  }
+  if (g_nopump) {
     wxr::Log("runtime: idle pump skipped (aoe2wxr_nopump.txt)");
-  else
+  } else {
+    wxr::Log("runtime: StartPumpOnce ->");
     StartPumpOnce();
+    wxr::Log("runtime: StartPumpOnce returned");
+  }
   wxr::Log("runtime: start at first present (xr=%d pump=%d)",
            g_noxr ? 0 : 1, g_nopump ? 0 : 1);
 }
@@ -959,6 +999,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(IDirect3DDevice9* self,
     // Deferred startup: safe now that the game owns a live device and has
     // completed its own Direct3DCreate9/CreateDevice (see StartRuntimeOnce).
     StartRuntimeOnce();
+    wxr::Log("Present: first frame continuing after runtime start");
   }
 
   // A heartbeat at normal level, not just verbose. On device the first log
@@ -1234,16 +1275,18 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
                                               IDirect3DDevice9** out) {
   ApplyCanvasSize(pp, "CreateDevice");
   if (pp) {
-    wxr::Log("CreateDevice: %ux%u fmt=%d windowed=%d hwnd=%p devtype=%d",
+    wxr::Log("CreateDevice: %ux%u fmt=%d windowed=%d hwnd=%p devtype=%d tid=%lu",
              pp->BackBufferWidth, pp->BackBufferHeight,
              (int)pp->BackBufferFormat, pp->Windowed ? 1 : 0,
-             (void*)pp->hDeviceWindow, (int)type);
+             (void*)pp->hDeviceWindow, (int)type, GetCurrentThreadId());
   }
 
   HRESULT hr = g_realCreateDevice
                    ? g_realCreateDevice(self, adapter, type, focus, flags, pp,
                                         out)
                    : D3DERR_INVALIDCALL;
+  wxr::Log("CreateDevice: real returned hr=0x%08lx out=%p (tid=%lu)",
+           (unsigned long)hr, out ? (void*)*out : NULL, GetCurrentThreadId());
   if (FAILED(hr) || !out || !*out) {
     wxr::Log("CreateDevice FAILED hr=0x%08lx", (unsigned long)hr);
     return hr;
@@ -1257,6 +1300,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(IDirect3D9* self, UINT adapter,
   // hook as the "original" and the first Present would recurse until the stack
   // died.
   EnterCriticalSection(&PatchLock());
+  wxr::Log("device hooks: patching vtable (tid=%lu)", GetCurrentThreadId());
   void** vtbl = *(void***)*out;
   if (vtbl[kIDirect3DDevice9_Present] != (void*)&Hooked_Present) {
     const bool p = PatchSlot(*out, kIDirect3DDevice9_Present,
@@ -1723,7 +1767,9 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
     case DLL_PROCESS_ATTACH:
       DisableThreadLibraryCalls(self);
       g_self = self;
+      g_mainBase = (void*)GetModuleHandleA(NULL);
       wxr::LogInit(self);
+      SetUnhandledExceptionFilter(CrashExceptionFilter);
       ReadFlags();
       ReportWrapper();
       // Spike S1. Safe from DllMain by construction: it reads the real
@@ -1816,6 +1862,7 @@ BOOL APIENTRY DllMain(HMODULE self, DWORD reason, LPVOID) {
       // Not guaranteed to run. Observed absent on Quest 3, where the
       // container appears to be killed outright. Never defer anything that
       // matters to here - treat it as a courtesy, not a shutdown path.
+      wxr::ReleaseAllHeldKeys("shutdown");
       wxr::XrShutdown();
       wxr::IntroSkipShutdown();
       wxr::Log("Present frames total: %ld", g_presents);

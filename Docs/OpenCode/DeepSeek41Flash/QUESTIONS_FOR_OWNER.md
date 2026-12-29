@@ -1,5 +1,81 @@
 # Questions for the owner — 2026-12-17
 
+> **2026-12-29 12:34 logs read — `MOD ON + noxr` PASSES; crash is in
+> `bind()`.** New staged d3d9 `6D18642D…` (PC matrix 0 failed) logs module
+> bases before bind, splits the post-bind log, and delays age2_x1 XR init by
+> 3 s as a workaround test — copy staging and run **Launch The Conquerors**
+> (normal) or Run Tests to see whether the delay lets MOD ON boot.
+>
+> **Click report — need the log:** please say whether the click/scroll
+> problem was in normal AoK play or during the `MOD ON + noxr` selftest run
+> (in noxr the XR client is off, so our laser pointer is intentionally absent
+> and WinlatorXR's own mouse is active — the log shows runtime mouse drags at
+> 34-54 s that look like someone playing during that run). If it was normal
+> play, copy the manual-play `aoe2wxr.log` / `aoe2wxr_x1.log` before another
+> selftest overwrites it, and say whether `aoe2wxr_dblclick.txt` exists in the
+> device game folders.
+>
+> **Table grips:** recorded — one grip with the ray off the table grabs/moves
+> the table (translate + yaw by hand delta); a second grip after that scales
+> larger/smaller. Confirm: should one-grip also move vertically (table_y), or
+> horizontal x/z + yaw only? Should two-grip also yaw from the hand line, and
+> should the table changes write straight to `aoe2wxr_table.txt` or wait for an
+> in-game Save? (Can implement after the click issue is pinned down.)
+>
+> **2026-12-29 later — TWO ITEMS:**
+> 1. **Resume across container relaunches now exists.** Copy the updated
+>    selftest (`A943CCCB…`) + README; Run Tests after a crash saves
+>    `selftest_resume.txt` and the popup says "Progress saved: relaunch the
+>    container and press Run Tests to continue with <mode>". After relaunching
+>    the container, Run Tests continues at the next row (one row per boot);
+>    delete `selftest_resume.txt` for a fresh run. Staged d3d9 is still
+>    `DDDAE9B0…` (finer XrInit logs).
+> 2. **Click regression report ("trigger click is moving the map instead of
+>    selecting things").** Please copy the manual-play game log (`aoe2wxr.log`
+>    for AoK or `aoe2wxr_x1.log` for Conquerors) from that session — line 1
+>    build stamp plus the `pointer:` / `stick:` / `key-state:` lines — and say
+>    whether a `aoe2wxr_dblclick.txt` file exists in the device game folders.
+>    That will show whether the map scroll is a stuck arrow-key hold from
+>    stick scroll or something in the click path.
+>
+> **2026-12-29 10:28 run read:** roll good confirmed; Conquerors MOD ON
+> crash pinned to XR init thread between `WSAStartup ok` and `bind ok`.
+> Selftest's "expansion doesn't work at all" was the post-crash session
+> poisoning (passive stalls in CreateDevice in that session; Launch un-modded
+> works fresh) — selftest now skips the ladder on a hard crash and says so.
+> New staging: d3d9 `DDDAE9B0…` (finer XrInit call logs), selftest
+> `F7DA935A…`. Please copy staging and run Run Tests again from a fresh
+> container to see which call (`socket() returned` / `bind() returned`) is
+> missing before the crash line.
+>
+> **2026-12-29 answers recorded** — see `DECISIONS.md` "2026-12-29 — owner
+> answers". Still open right now:
+>
+> 1. **Conquerors device results:** once your test run finishes, please copy
+>    `selftest_summary.txt` + logs into `E:\tmp\AOE2\DeviceTest` (the staged
+>    build for that was `1EEA0B4C…`; current staging is `1B037AB3…` which
+>    differs only by opt-in double-click + README/CLAUDE docs — run the device
+>    test on whichever copy is on the device). The `[crash] unhandled ...`
+>    line / last log line and the noxr / nopump rows should name where
+>    Conquerors MOD ON dies; also whether nohooks/passive still stall at
+>    CreateDevice.
+> 2. **Radial-sector menu opener details** (for slice B): which radial should
+>    carry the table/VR menu entry — left Y or right B — and should it be one
+>    sector on the first page or a dedicated sector list? (No need to answer
+>    until you want slice B started.)
+> 3. **Recentre binding** (still unassigned): which button/chord should set
+>    the recentre origin? (WinlatorXR's own recentre may cover it; say if you
+>    want an in-mod binding.)
+>
+> Everything else from the previous panel is answered; the older lists below
+> are kept for history.
+
+> **2026-12-29 latest status:** staged d3d9 `1B037AB3…` (modifier double-click
+> now **opt-in** via `aoe2wxr_dblclick.txt`, off by default), README
+> `03EC2ED0…`, selftest `41957AAA…` (writes `test_finished.txt`; launcher pops
+> result), launcher `9E9A2FFF…`. PC matrix 0 failed of 5 — pointer x1/aok
+> 94/94, menu 11/11, transform 95/95.
+
 Open items only; older questions (2026-11-29/30) are answered in
 `DECISIONS.md` / `QUESTIONS.md`. Ask when each item is actually needed, not
 all at once.

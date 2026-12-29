@@ -312,6 +312,7 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Test-LogContains 'Direct3DCreate9' 'Direct3DCreate9'
   Test-LogContains 'Present: first frame' 'first Present'
   Test-LogContains 'composite: table up' 'table drawn'
+  Test-LogContains 'camera: roll sign \+1 \(aoe2wxr_roll\.txt absent; default \+1 = head pose\)' 'table roll default +1 (head pose, not mirrored)'
 
   $wantYaw = [double]$cfg.table_yaw
   $wantScale = [double]$cfg.table_scale
@@ -547,6 +548,115 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Expect-Log 'pointer: LEFT click released at press pixel' 'left trigger release' 3000 | Out-Null
   Start-Sleep -Milliseconds 150
 
+  # 9. Modifier double-click is OPT-IN (owner 2026-12-29): without
+  #    aoe2wxr_dblclick.txt, A + right trigger is a plain single click (one
+  #    InputAPI press/release cycle). With the marker, A + right trigger emits
+  #    a second synthetic cycle after the gap; right-hand A still must not
+  #    modify a left-trigger click (modifier = pointer owner's hand only).
+  $markerDblclick = Join-Path $exeDir 'aoe2wxr_dblclick.txt'
+  Remove-Item -LiteralPath $markerDblclick -Force -ErrorAction SilentlyContinue
+  $script:synth.ClearCaptures()
+  $pdx = [int]($fw * 0.45); $pdy = [int]($fh * 0.55)
+  $script:synth.AimRightAtPixel([single]$pdx, [single]$pdy, $fw, $fh)
+  Start-Sleep -Milliseconds 150
+  $script:synth.SetButton(10, $true)   # A, right hand
+  Start-Sleep -Milliseconds 80
+  $script:synth.SetButton(18, $true)
+  $plainDown = Expect-Log 'pointer: LEFT down surface=GROUND pixel=\(\d+,\d+\) via INPUTAPI' 'default A + right trigger is a plain click' 3000
+  $plainMod = if ($plainDown) { $plainDown.Value -match 'double-click modifier' } else { $true }
+  Add-Result 'modifier double-click is OFF by default' (-not $plainMod) ("line=" + $(if ($plainDown) { $plainDown.Value.Trim() } else { '' }))
+  $script:synth.SetButton(18, $false)
+  Expect-Log 'pointer: LEFT click released at press pixel' 'default plain click released' 3000 | Out-Null
+  Start-Sleep -Milliseconds 300
+  $plainMsgs = $script:synth.GetInputMessages()
+  $plainTrue = @($plainMsgs | Where-Object { $_ -match '^M,true,false' }).Count
+  $plainFalse = @($plainMsgs | Where-Object { $_ -match '^M,false,false' }).Count
+  Add-Result 'default plain click emits one press/release cycle' (($plainTrue -eq 1) -and ($plainFalse -eq 1)) ("true=$plainTrue false=$plainFalse")
+  $script:synth.SetButton(10, $false)
+  Start-Sleep -Milliseconds 800   # clear the mod's 700 ms double-click window
+
+  New-Item -ItemType File -Path $markerDblclick -Force | Out-Null
+  $script:synth.ClearCaptures()
+  $script:synth.AimRightAtPixel([single]$pdx, [single]$pdy, $fw, $fh)
+  Start-Sleep -Milliseconds 150
+  $script:synth.SetButton(10, $true)   # A, right hand
+  Start-Sleep -Milliseconds 80
+  $script:synth.SetButton(18, $true)
+  $modDown = Expect-Log 'pointer: LEFT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI \(double-click modifier\)' 'A + right trigger is a double-click modifier press' 3000
+  if ($modDown) {
+    $mdx = [int]$modDown.Groups[1].Value; $mdy = [int]$modDown.Groups[2].Value
+    Add-Result 'double-click modifier aim pixel' (([Math]::Abs($mdx - $pdx) -le 2) -and ([Math]::Abs($mdy - $pdy) -le 2)) ("down=($mdx,$mdy) expected=($pdx,$pdy)")
+  } else { Add-Result 'double-click modifier aim pixel' $false 'no down line' }
+  $script:synth.SetButton(18, $false)
+  Expect-Log 'pointer: LEFT click released at press pixel' 'double-click modifier first click released' 3000 | Out-Null
+  Expect-Log 'pointer: double-click modifier - synthetic second click queued' 'double-click second click queued' 2000 | Out-Null
+  Expect-Log 'pointer: synthetic double-click down at' 'double-click synthetic down' 3000 | Out-Null
+  Expect-Log 'pointer: synthetic double-click up at' 'double-click synthetic up' 3000 | Out-Null
+  $msgs = $script:synth.GetInputMessages()
+  $trueCount = @($msgs | Where-Object { $_ -match '^M,true,false' }).Count
+  $falseCount = @($msgs | Where-Object { $_ -match '^M,false,false' }).Count
+  Add-Result 'double-click emitted two press/release cycles' (($trueCount -eq 2) -and ($falseCount -eq 2)) ("true=$trueCount false=$falseCount msgs=" + ($msgs -join ' | '))
+
+  $script:synth.ClearCaptures()
+  $ldx = [int]($fw * 0.35); $ldy = [int]($fh * 0.55)
+  $script:synth.AimLeftAtPixel([single]$ldx, [single]$ldy, $fw, $fh)
+  Start-Sleep -Milliseconds 150
+  $script:synth.SetButton(7, $true)
+  $ldLine = Expect-Log 'pointer: LEFT down surface=GROUND pixel=\(\d+,\d+\) via INPUTAPI' 'A + left trigger is still a normal click' 3000
+  $isMod = if ($ldLine) { $ldLine.Value -match 'double-click modifier' } else { $true }
+  Add-Result 'right-hand A does not modify a left-trigger click' (-not $isMod) ("line=" + $(if ($ldLine) { $ldLine.Value.Trim() } else { '' }))
+  $script:synth.SetButton(7, $false)
+  Expect-Log 'pointer: LEFT click released at press pixel' 'left trigger click released' 3000 | Out-Null
+  Start-Sleep -Milliseconds 250
+  $afterMsgs = $script:synth.GetInputMessages()
+  $afterTrue = @($afterMsgs | Where-Object { $_ -match '^M,true' }).Count
+  Add-Result 'left trigger click emitted no synthetic second click' ($afterTrue -eq 1) ("trueCount=$afterTrue msgs=" + ($afterMsgs -join ' | '))
+  $script:synth.SetButton(10, $false)
+  Remove-Item -LiteralPath $markerDblclick -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 150
+
+  # 10. Thumbstick map scroll: either stick -> HELD arrow keys via the key-state
+  #    hooks (owner Stage 7 spec). Deadzone 0.20, diagonals = two keys, larger
+  #    magnitude wins, release on deadzone.
+  $script:synth.SetStick(0, 0.9, 0.0)
+  Expect-Log 'key-state: hold vk=0x27 down' 'left stick right holds VK_RIGHT' 2000 | Out-Null
+  Expect-Log 'stick: scroll RIGHT' 'stick scroll direction RIGHT' 1500 | Out-Null
+  # The game must actually receive the held arrow: x1 polls GetKeyboardState
+  # every frame (verbose log), the base game reads the message queue
+  # (WM_KEYDOWN with auto-repeat, posted by KeyHold/KeyHoldRepeat).
+  Expect-Log '(keyboard-state: held[^\r\n]* 27|msg\([^)]*\): key-down vk=0x27 )' 'game sees VK_RIGHT (state or message)' 2500 | Out-Null
+  $script:synth.SetStick(0, 0.0, 0.0)
+  Expect-Log 'key-state: hold vk=0x27 up' 'stick centre releases VK_RIGHT' 2000 | Out-Null
+  Expect-Log 'msg\([^)]*\): key-up vk=0x27 ' 'stick centre posts VK_RIGHT key-up message' 2000 | Out-Null
+  Start-Sleep -Milliseconds 120
+
+  $dzFrom = Read-SharedText $script:logPath
+  $script:logPos = $dzFrom.Length
+  $script:synth.SetStick(0, 0.15, 0.0)
+  Start-Sleep -Milliseconds 300
+  $dzText = Read-SharedText $script:logPath
+  $dzSlice = if ($dzText.Length -gt $dzFrom.Length) { $dzText.Substring($dzFrom.Length) } else { '' }
+  Add-Result 'stick inside deadzone holds no key' (-not ($dzSlice -match 'hold vk=0x27 down')) ('slice=' + $dzSlice.Length)
+  $script:logPos = $dzText.Length
+  $script:synth.SetStick(0, 0.0, 0.0)
+  Start-Sleep -Milliseconds 120
+
+  $script:synth.SetStick(1, -0.7, 0.7)
+  Expect-Log 'key-state: hold vk=0x25 down' 'diagonal holds VK_LEFT' 2000 | Out-Null
+  Expect-Log 'key-state: hold vk=0x26 down' 'diagonal holds VK_UP' 2000 | Out-Null
+  Expect-Log 'stick: scroll UP\+LEFT' 'right stick diagonal UP+LEFT' 1500 | Out-Null
+  $script:synth.SetStick(1, 0.0, 0.0)
+  Expect-Log 'key-state: hold vk=0x25 up' 'diagonal release VK_LEFT' 2000 | Out-Null
+  Expect-Log 'key-state: hold vk=0x26 up' 'diagonal release VK_UP' 2000 | Out-Null
+  Start-Sleep -Milliseconds 120
+
+  $script:synth.SetSticks(0.0, 0.3, 0.95, 0.0)
+  Expect-Log 'key-state: hold vk=0x27 down' 'larger right stick holds VK_RIGHT' 2000 | Out-Null
+  Expect-Log 'stick: scroll RIGHT \(stick=right' 'larger stick wins over deflected left' 1500 | Out-Null
+  $script:synth.SetSticks(0.0, 0.0, 0.0, 0.0)
+  Expect-Log 'key-state: hold vk=0x27 up' 'both sticks centre releases VK_RIGHT' 2000 | Out-Null
+  Start-Sleep -Milliseconds 120
+
   # No InputAPI failure logged anywhere.
   $t = Read-SharedText $script:logPath
   $failedInput = [regex]::IsMatch($t, 'inputapi: .*FAILED')
@@ -642,14 +752,16 @@ try {
       $markerFreerun = Join-Path $exeDir 'aoe2wxr_freerun.txt'
       $markerVerbose = Join-Path $exeDir 'aoe2wxr_verbose.txt'
       $markerClicks = Join-Path $exeDir 'aoe2wxr_clicks.txt'
+      $markerDblclick = Join-Path $exeDir 'aoe2wxr_dblclick.txt'
       $tableFile = Join-Path $exeDir 'aoe2wxr_table.txt'
       Backup-File $markerFreerun $backupDir 'freerun.txt' $files
       Backup-File $markerVerbose $backupDir 'verbose.txt' $files
       Backup-File $markerClicks $backupDir 'clicks.txt' $files
+      Backup-File $markerDblclick $backupDir 'dblclick.txt' $files
       Backup-File $tableFile $backupDir 'table.txt' $files
 
       # Start from clean transient state for this title.
-      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick -Force -ErrorAction SilentlyContinue
       New-Item -ItemType File -Path $markerFreerun -Force | Out-Null
       New-Item -ItemType File -Path $markerVerbose -Force | Out-Null
       if ($Scenario -eq 'pointer') {

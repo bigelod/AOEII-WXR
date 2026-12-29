@@ -1584,3 +1584,479 @@ desktop selftest 2/2 PASS, exit 0.
 MOD ON with first-Present runtime start; if not, +noxr/+nopump rows name the
 trigger; virtual arrow visibility/tracking in menus; FOV/roll/distortion,
 0.55 m table, 2.2 cm crosshair, key filter on device; Run Tests cleanup.
+
+---
+
+## 2026-12-29 - Device run of 9956F247: roll default WRONG (must be +1), Conquerors reaches first Present then dies, nohooks ladder stalls at CreateDevice; new build FBE85971
+
+**Device logs supplied by owner** (`E:\tmp\AOE2\DeviceTest`, new run
+2026-12-29 00:03-00:09; older 12-18 logs moved to `DeviceTest\OldTests\`).
+Build `9956F247…` (stamp Dec 19 2026 00:07:24), selftest `A91CE7A5…`,
+launcher `E652DBF6…`; launcher log: checkbox initial -1, default -1 written
+(markers absent in both folders — no stale roll marker this time).
+
+**Age of Kings [MOD ON]: PASS** (all checks; 60 s run; poses PASS, camera lines
+8, roll span 49 deg, fwd span 0.86). Log has:
+`camera: roll sign -1 (aoe2wxr_roll.txt absent; default -1 = XOPS)`.
+**Owner report mid-run:** as the user rolled their head, the table rolled
+*with them* — very disorienting. Same defect the owner reported on 2026-12-08
+when -1 was active. **Conclusion:** default -1 is wrong; +1 (camera takes the
+head's own up vector, table stays level in the world) is correct. The
+2026-12-19 "default -1 correct" statement was based on the 12-18 run whose log
+was actually `roll sign +1` from a stale `aoe2wxr_roll.txt=1` marker, while
+the old log text misleadingly said "aoe2wxr_roll.txt absent; default -1".
+History: the 12-18 device runs all ran +1 (marker=1 from 12-08 staging).
+
+**The Conquerors [MOD ON] — old death fixed, new one found:** deferred
+start removed the death inside real `Direct3DCreate9`. Log now reaches
+`Direct3DCreate9(sdk=32)`, `CreateDevice`, `device hooks`, composite setup,
+`Present: first frame`, `idle pump ON`, `runtime: start at first present
+(xr=1 pump=1)`, then the process exits/crashes (~3 s) with no `xr:` line, no
+`modules(first frame)` and no composite draw lines (selftest survived FAIL;
+intro skipped FAIL; drawing none). Two threads are started at that line
+(`XrInitAsync` and `StartPumpOnce`).
+
+**Ladder rows all stall at `CreateDevice`:** nohooks, nohooks+noskip,
+nohooks+noskip+noxr, nohooks+noskip+nopump and passive each stay alive the
+full 60 s (selftest kills them; "survived PASS") with the log ending at
+`CreateDevice: 800x600 fmt=22 windowed=0 ... devtype=1` — no `device hooks:`
+line, no first Present. In nohooks the skip thread keeps logging InputAPI
+clicks (to 14.7 s), so the process is alive, main thread stuck around the real
+CreateDevice call / vtable patch. Passive also stalls now, whereas 17E927DF
+passive booted fully on 12-18 (old passive log: device hooks at 2.719 s).
+Note normal MOD ON *does* get past CreateDevice — the only DllMain difference
+from nohooks/passive is the USER32 IAT hook install (`CursorHookInstall` /
+`MsgHookInstall`). Also the ladder's noxr/nopump rows were nested under
+nohooks, so they never reached first Present and answered nothing (selftest
+summary: "boots in NO configuration (incl. passive)").
+
+**Changes in new build `FBE85971EBB5B40A2D23148F38F8BEF39C1E388DCF489F1171B10881E39DBA4B`
+(229,376 B):**
+- `src/render/composite.cpp`: **roll default flipped to +1**; marker whose
+  first byte is '-' still selects -1 (mirror); log now
+  `camera: roll sign +1 (aoe2wxr_roll.txt absent; default +1 = head pose)`.
+- `tools/launcher/wxr_launcher.cpp`: checkbox inverted —
+  `Table roll: mirror to -1  (unchecked = default +1)`, checked writes
+  `-1\r\n` in both folder markers, unchecked deletes; log wording updated.
+- `Release/Deployables/README.txt`: roll section updated (hash `0340E91C…`).
+- Instrumentation (logs only, no behaviour): `CreateDevice` logs tid and
+  `CreateDevice: real returned hr=... out=...`; `device hooks: patching
+  vtable (tid=...)`; `StartRuntimeOnce` logs before/after `XrInitAsync` and
+  `StartPumpOnce`; `Present: first frame continuing after runtime start`;
+  `IdlePresentThread` logs entry + timer set; `XrInit` logs init start,
+  WSAStartup ok, bind ok, handshake written; `CursorHookLogModules` logs
+  `modules: snapshot begin`.
+- `tools/selftest/wxr_selftest.cpp`: noxr/nopump are now single-variable rows
+  in NORMAL mode (hooks/skip/pump on, only the named component off); ladder
+  order `nohooks → noxr → nopump → nohooks+noskip → passive`; labels
+  `MOD ON + noxr` / `MOD ON + nopump`; assertions updated (input hooks must be
+  installed; marker honoured via `XR client skipped` / `idle pump skipped`).
+- Staged to `Release\Deployables` (both d3d9 slots) and `E:\tmp\AOE2` (both
+  d3d9 slots + selftest/launcher/README): selftest
+  `C7CB3AE1F9935E3591E12FD824AE27DF23DFE42DAF80DF2C3EE5115080D2D225`,
+  launcher
+  `CBA2EA1D94565D7CFC163E79C3F3A0CBECC72514C294F860ADEC56DD330DE3F8`,
+  README `0340E91C76054EAA93F2185B61A652D20652D0E9FE7A6C467C58B4E88570C839`.
+  No roll markers in staging.
+
+**Verified on PC (2026-12-29, the owner's PC test copy):** desktop
+selftest 2/2 PASS exit 0; `pc_test pointer-x1` 64/64 PASS; pointer-x1 with
+table transform (yaw 35, scale 1.15, x 0.10, z -0.05) 65/65 PASS. Logs confirm
+`camera: roll sign +1 (... absent; default +1 = head pose)` and the new
+diagnostic lines in the right order.
+
+**Unproven / next device run:** (1) AoK table stays level on head roll with
++1; (2) Conquerors normal — the new instrumentation should name whether the
+process dies in main thread after `Present: first frame continuing`, in
+`XrInit` (init start/WSAStartup/bind...), in pump thread, or in
+`modules: snapshot begin`; (3) `noxr` / `nopump` rows now reach first Present
+and say which started component kills it; (4) why nohooks/passive stall at
+CreateDevice while normal passes it (logs around `CreateDevice: real
+returned` and `patching vtable` will localise).
+
+### 2026-12-29 overnight (later) — diagnostics build 085E1412 staged
+
+- **Added unhandled-exception filter** (`src/d3d9_proxy.cpp`, installed in
+  DllMain; `LogCrash` raw write in `src/log.cpp` bypasses the log lock so a
+  crash while holding it still writes): logs
+  `[crash] unhandled code=0x%08lx addr=%p tid=%lu main=%p rva_main=0x%08lx
+  self=%p rva_self=0x%08lx info0=%lu info1=%p` (for an access violation
+  info0 is read/write, info1 the faulting address). CONTINUE_SEARCH so the
+  process still dies normally. Main/self module bases recorded in DllMain;
+  no loader calls inside the filter.
+- **Selftest now records the child exit code**: `survived ....... PASS (alive
+  at deadline, killed; code=0x...)` / `clean exit (code=0x...)` / `FAIL
+  (exited early, code=0x...)` — tells a clean ExitProcess from a crash.
+- New staged artefacts (Release\Deployables + E:\tmp\AOE2, both d3d9 slots):
+  d3d9.dll `085E141258C5DA95BB3F3C31932320805DE9E7FC4237B83E5ECF575877C98CD7`
+  (229,888 B), selftest
+  `E07A1E66A6D73BFC9EBBEDB954B8CF6D316B7C5FC9BD98A301A551320FE0F75C`; launcher
+  `CBA2EA1D…` and README `0340E91C…` unchanged. Roll default +1 and all
+  earlier 12-29 diagnostics are included.
+- **PC verified on 085E1412:** desktop selftest 2/2 PASS exit 0 (shows the new
+  exit-code text; `code=0x00000000` for deadline-killed runs); full pc_test
+  matrix 0 failed runs of 5 — pointer-x1 64/64, pointer-aok 64/64, menu-x1
+  11/11, menu-aok 11/11, transform-x1 65/65.
+- Still uncommitted pending owner hardware verification.
+
+### 2026-12-29 overnight (later still) — thumbstick map scroll built; staged build EFE2ED77
+
+**Feature: either thumbstick scrolls the map as held arrow keys** (owner spec,
+`Docs/ClaudeCode/PROJECT_PLAN.md` Stage 7 + `CORRECTIONS.md` C2a; `src/input/pointer.cpp`
+`UpdateStickScroll`/`StickDeadzone`, `src/input/msg_hook.cpp` `KeyHold`/
+`KeyHoldRepeat`/`ReleaseAllHeldKeys`):
+- Either stick, same job; larger magnitude wins (never summed); deadzone 0.20
+  default, `aoe2wxr_deadzone.txt` overrides (0.05..0.90); release hysteresis 80%
+  of deadzone; 8-way quantisation (diagonals hold two arrow keys, boundary at
+  22.5 deg); game's own scroll speed; active only while `AeInGame() != 0`
+  (menus/modals release).
+- Delivered through the existing in-process key-state hooks (GetKeyState /
+  GetAsyncKeyState / GetKeyboardState: new `g_hold[256]` table) AND, like a
+  real held keyboard, WM_KEYDOWN (+ ~16 Hz auto-repeat from `KeyHoldRepeat`)
+  / WM_KEYUP posted to the game window — because `age2_x1` reads the state
+  array while `empires2` (base game) reads arrow keys from its message queue
+  (measured in the pc_test logs: x1 logs `keyboard-state: held 27`, AoK only
+  sees the messages). Release paths: deadzone, AeInGame()==0, pose loss,
+  `ReleaseAllHeldKeys` on DLL_PROCESS_DETACH.
+- **Assumption to confirm on device:** stick +Y is treated as UP, +X as RIGHT
+  (OpenXR/Quest convention); if vertical scroll is reversed, flip the `y`
+  sign in `UpdateStickScroll` (one line). No real controller has driven this
+  yet — PC synthetic tests verify the state machine only.
+- `tools/pc_test`: `xr_synth.cs` gained `SetSticks(lx,ly,rx,ry)` (atomic
+  both-stick update); pointer scenario gained 11 checks (x1 78/78, aok 78/78):
+  left stick right -> VK_RIGHT held, game sees it (state array or message),
+  release on centre (key-state up + WM_KEYUP seen by the game), deadzone holds
+  nothing, right stick diagonal up+left -> VK_UP+VK_LEFT, larger stick wins,
+  both centre releases.
+- **Stage watch:** earlier matrix run on intermediate build AADE670B failed one
+  AoK check because the game does not call GetKeyboardState for arrows — that
+  is what exposed the message-queue gap above; fixed by posting messages too.
+
+**Staged artefacts (Release\Deployables + E:\tmp\AOE2, both d3d9 slots):**
+- `d3d9.dll` `EFE2ED77B0E0AFD64FD9982D9221009906EA6FA4BF796B0E7BE89622E12E9FD7`
+  (232,448 B) — includes roll default +1, crash filter, exit-code selftest,
+  the 12-29 instrumentation, and stick scroll.
+- selftest `E07A1E66A6D73BFC9EBBEDB954B8CF6D316B7C5FC9BD98A301A551320FE0F75C`
+  (unchanged), launcher `CBA2EA1D…` (unchanged), README
+  `43CDFB3D48BCA7760BDC502CE973732ABE8456CABBD17480A4A17FCE9A391D93`
+  (12167 B; adds the deadzone marker entry).
+- **PC verified on EFE2ED77:** desktop selftest 2/2 PASS (clean exit code 0);
+  full pc_test matrix 0 failed of 5 — pointer-x1 78/78, pointer-aok 78/78,
+  menu-x1 11/11, menu-aok 11/11, transform-x1 79/79.
+- An earlier matrix round on EFE2ED77 showed one precondition failure
+  (`game process free before launch - age2_x1 running`) caused by a game
+  process still exiting from the immediately preceding manual selftest; a
+  clean rerun was 0 failed.
+
+### 2026-12-29 overnight (final) — modifier double-click + pointer state snapshot; staged 1EEA0B4C
+
+**Feature: A + right trigger / X + left trigger = double-click** (owner combo
+spec, WORKLOG 2026-11-29; `src/input/pointer.cpp`):
+- The modifier belongs to the hand that owns the pointer: at trigger press
+  (`which==0`, InputAPI/match channel only — menus keep posted clicks) the
+  modifier is `Pressed(10)` (A) when the active hand is right, `Pressed(8)` (X)
+  when left. Holding A while the LEFT trigger presses does not double-click
+  (tested). A posted (menu) click never synthesises a second click.
+- First click is the normal physical press/release; on release (not a drag) a
+  second synthetic InputAPI click cycle is queued at the press pixel:
+  wait gap -> cursor warp -> down (latched ~50 ms, `g_synthLeftDown` keeps it
+  composed with any other button state) -> up. Gap:
+  `aoe2wxr_dblgap_ms.txt` 30..1000 ms, **default 150 ms — a device-tuned value,
+  not measured on hardware yet**. Deferred up to 400 ms if another press is
+  held; cancelled with a release on pose loss or leaving the match channel.
+- Logging: press line gains `(double-click modifier)`, then
+  `pointer: double-click modifier - synthetic second click queued ...`,
+  `pointer: synthetic double-click down/up at (x,y)`;
+  `pointer: synthetic double-click gap %d ms (...)` once.
+- **Race fixed while testing this:** `PointerUpdate` took `const XrState&` to
+  the live `g_state` while the receive thread overwrites it. A packet landing
+  between choosing the active hand and reading the trigger made a right-trigger
+  press use the previous (left) hand — the double-click check failed 1 run in
+  2 with `LEFT down ... (double-click window)` at the left-hand pixel. Now
+  `const XrState st = XrGetState();` is a local snapshot per frame (state is
+  small; one frame of stale data is the documented harmless kind). This is a
+  real input fix, not only a test fix.
+- `tools/pc_test`: pointer scenario adds the double-click section (A+right
+  trigger modifier tag + aim pixel, queued/down/up logs, exactly 2 InputAPI
+  true + 2 all-false cycles; A held + left trigger is normal, 1 cycle). Also
+  adds a regression check `camera: roll sign +1 (... absent; default +1 =
+  head pose)` and the 11 stick-scroll checks from the section above.
+- README gains `aoe2wxr_dblgap_ms.txt` entry.
+
+**Final staged artefacts (Release\Deployables + E:\tmp\AOE2, both d3d9 slots):**
+- `d3d9.dll` `1EEA0B4CCE8F3E68D29D98F513F5B6BF1AD7E16CCDD1AB17390BEB4B021AD850`
+  (233,984 B) — roll +1 default, crash exception filter, runtime diagnostics,
+  selftest exit codes, thumbstick scroll, modifier double-click, pointer state
+  snapshot.
+- selftest `E07A1E66A6D73BFC9EBBEDB954B8CF6D316B7C5FC9BD98A301A551320FE0F75C`
+  (154,112 B, unchanged), launcher `CBA2EA1D…` (unchanged), README
+  `96465CA21F14813E9BA52659BB5C7FBB2B0F6C8C9E00DC4793ECC644AE4C60DE`
+  (12,476 B).
+- **PC verified on 1EEA0B4C:** full pc_test matrix 0 failed of 5 — pointer-x1
+  90/90, pointer-aok 90/90, menu-x1 11/11, menu-aok 11/11, transform-x1 91/91.
+- Still uncommitted pending owner hardware verification.
+
+### 2026-12-29 — self-test finished popup in the launcher (owner request)
+
+- **Selftest** (`tools/selftest/wxr_selftest.cpp`) writes `test_finished.txt`
+  beside itself as its final act (after `selftest_summary.txt`): headline
+  result `N of M titles passed (normal mode)`, device/wait, any `DIAGNOSIS:`
+  lines, `Full report: selftest_summary.txt`. It deletes any stale
+  `test_finished.txt` at start so a leftover can never trigger an instant
+  popup.
+- **Launcher** (`tools/launcher/wxr_launcher.cpp`): Run Tests now deletes any
+  stale `test_finished.txt`, starts a 1 s `WM_TIMER` and keeps the selftest
+  process handle. On each tick it polls `test_finished.txt` (ignoring a
+  zero-byte read while the writer is mid-write); when readable it deletes the
+  file, closes the handle, kills the timer, logs
+  `selftest: finished signal read (N bytes) - popup shown` and shows a
+  topmost/foreground `MessageBoxA` titled `AOEII-WXR Self Test` with the file
+  text. If the selftest process exits without writing the file, it shows a
+  warning popup instead. Pressing Run Tests again while the selftest is
+  running is refused with a status line.
+- **Verified on PC:** standalone selftest `test_finished.txt` content (2 of 2
+  passed); end-to-end launcher flow scripted (post `IDC_RUNTESTS`, wait for
+  the popup, read text, click OK): popup appeared after the real 2x45 s run
+  with `AOEII-WXR self test finished / 2 of 2 titles passed (normal mode) /
+  device=no per-title wait=45s / Full report: selftest_summary.txt`,
+  `test_finished.txt` gone afterwards, launcher log has `selftest: launched -
+  polling for test_finished.txt` and `selftest: finished signal read (132
+  bytes) - popup shown`.
+- New staged tools (Release\Deployables + E:\tmp\AOE2): selftest
+  `41957AAA524DE528F4B6E6537B80A94C4B63DC2795C3DDD99D17140FD7BC0A69`
+  (155,136 B), launcher
+  `9E9A2FFAAF61A68802A234E0E0BDF1902A8E9BE3E4BAFBCA184DDA6CD445096A`
+  (123,904 B). d3d9 stays `1EEA0B4C...`, README `96465CA2...`.
+
+### 2026-12-29 — owner answers during device test + double-click made opt-in (build 1B037AB3)
+
+- **Owner device test of 1EEA0B4C running:** "roll is good on first test with
+  AOE2 normal" — default +1 confirmed on device (AoK normal run). Conquerors
+  results still pending at time of writing.
+- **Owner answered `QUESTIONS_FOR_OWNER.md` via the interactive panel**
+  (full list in DECISIONS.md): both sticks scroll, direction correct, 0.20
+  deadzone good; modifier double-click works with trigger pulls and 150 ms gap
+  is good, **but must not be a launch default**; menu opener = radial sector;
+  grip deselect = release without movement; table default = shipped file +
+  in-game Save; modal auto-dismiss = EULA only; 2D flash not seen; base-game
+  Quest test after Conquerors boots; root CLAUDE.md amended to note both
+  stacks (done); FutureGames boundary after Milestone 6.
+- **Code:** `src/input/pointer.cpp` — modifier double-click is now **opt-in**
+  via `aoe2wxr_dblclick.txt` (`ModifierDoubleClickEnabled()`, checked per
+  trigger press, logged when state changes). Absent marker = A/X + trigger is
+  a normal single click (default launch behaviour). `README.txt` documents the
+  marker; `pc_test` pointer scenario now verifies the default-off behaviour
+  (plain click, 1 InputAPI cycle, no modifier) and then creates the marker to
+  verify the enabled double-click twice-cycle path on both titles.
+- **Staged (Release\Deployables + E:\tmp\AOE2):**
+  - d3d9.dll `1B037AB32A05FC4A61B0E59030638F1782D58757138250D7EE0EB79E169E2AE1`
+    (233,984 B)
+  - selftest `41957AAA…` (155,136 B, unchanged), launcher `9E9A2FFF…`
+    (123,904 B, unchanged), README
+    `03EC2ED00AA26D92FA74191A719C4E5C9672636612F0BFE6BB4CB95580F58E1F`
+    (12,726 B)
+  - `CLAUDE.md` amended per owner answer (desktop pin vs measured device
+    stack).
+- **PC verified on 1B037AB3:** full pc_test matrix 0 failed of 5 — pointer-x1
+  94/94, pointer-aok 94/94, menu-x1 11/11, menu-aok 11/11, transform-x1 95/95.
+  Includes `modifier double-click is OFF by default` and `default plain click
+  emits one press/release cycle` on both titles, then the opt-in double-click
+  checks.
+
+### 2026-12-29 — device run 10:28 (build 1EEA0B4C, 01:03:12): crash pinned to XR init thread, poisoned ladder explained; staged DDDAE9B0
+
+**Owner report:** "roll is good on first test with AOE2 normal"; tests ran
+with 1EEA0B4C. Logs copied to DeviceTest at 10:25-10:31.
+
+- **Age of Kings MOD ON: PASS** in full (poses, 60 s run killed at deadline).
+  `camera: roll sign +1` confirmed; owner confirmed roll good on device.
+- **The Conquerors MOD ON:** now gets through CreateDevice (`real returned
+  hr=0`), vtable hooks, first Present, `runtime: XrInitAsync`, `StartPumpOnce`,
+  pump thread, and `Present: first frame continuing after runtime start` /
+  `modules: snapshot begin (first frame)` — then crashes **in the XR init
+  thread (tid=492)**. Crash filter line:
+  `[crash] unhandled code=0xc0000005 addr=0D00F9A8 tid=492 main=00400000
+  rva_main=0x0cc0f9a8 self=7A820000 rva_self=0x927ef9a8 info0=0 info1=FFFFFFFF`
+  Last XR log: `xr: WSAStartup ok` (3.038); no `xr: bind ok`. So the fault is
+  between WSAStartup returning and bind returning — `socket()`, the sockaddr
+  setup (`htons`/`htonl`), or `bind()`. (Skip thread's InputAPI socket calls
+  work later at 8 s in nohooks runs, so `socket()` is not universally broken;
+  what differs is the moment/thread.)
+- **Ladder rows all stalled inside real `CreateDevice`:** nohooks, noxr,
+  nopump each alive 60 s (killed), log ends at `CreateDevice: 800x600 ...`
+  with no `CreateDevice: real returned`; then nohooks+noskip and passive
+  exited early code 0 about 5-6 s in, still with the log ending at
+  `CreateDevice:`. Summary printed `DIAGNOSIS: The Conquerors boots in NO
+  configuration (incl. passive) - problem is below the mod`, popping "doesn't
+  work at all".
+- **Owner pushed back:** AoE2 expansion works fine with launcher's "Launch
+  un-modded" (passive in a fresh session). **Conclusion: the ladder is
+  invalidated by the crash** — after the MOD ON crash (with a live D3D9
+  device), later processes in the same container session hang in DXVK
+  `CreateDevice`, including passive. This is session poisoning, not a game
+  problem; the selftest's "below the mod" diagnosis was wrong for this case.
+- **Changes for next run (staged):**
+  - `src/xr/client.cpp`: finer XrInit logs around every call in the crash
+    window — `xr: WSAStartup ok (tid=.. ws2_32=<base> wsock32=<base>)`,
+    `xr: socket() ->`, `xr: socket() returned %ld`, `xr: bind() -> fd=.. port=..
+    len=..`, `xr: bind() returned %d err=%d`, then `xr: bind ok`. The module
+    bases let us tell whether 0D00F9A8 fell inside ws2_32/wsock32.
+  - `tools/selftest/wxr_selftest.cpp`: if MOD ON ends with a `[crash]` line or
+    an early nonzero exit code, **skip the bisect ladder** and emit a
+    `DIAGNOSIS:` saying MOD ON failed early (code, crash line), that the ladder
+    was skipped because a hard crash can poison the session's D3D state
+    (passive then stalls in CreateDevice while Launch un-modded works fresh),
+    and to relaunch the container before the next test. Popup/summary carry
+    that text instead of the misleading "boots in NO configuration".
+  - **Staged:** d3d9 `DDDAE9B0963FFA81E55D91B208061739053836DCA22A8ABB07B7016ADEC9DF0D`
+    (233,984 B), selftest
+    `F7DA935AF76A8A56B0BA24A68F969A2E18FC9F569A4082F3FCC14C30504B34A5`
+    (155,136 B); launcher `9E9A2FFF…`, README `03EC2ED0…` unchanged.
+  - PC verified: desktop selftest 12 s 2/2 PASS; `pc_test pointer-x1` 94/94;
+    new XR lines present in order (`socket() returned 1764`, `bind() returned
+    0 err=0`).
+- **Next device run (after copying staging):** Run Tests from a fresh container
+  should now show the last XR line before the crash (`socket() returned ...`
+  or `bind() ->` without `returned`) → exact faulting call. If it still crashes,
+  the `ws2_32`/`wsock32` bases vs `addr=0D00F9A8` identify the module.
+
+### 2026-12-29 — owner ran DDDAE9B0, asked how to continue across container relaunches; selftest resume added; click regression report
+
+- Owner reported the new selftest told them to relaunch the container and
+  asked how to continue from where it left off if each boot is one run:
+  **selftest now has a resume state file** `selftest_resume.txt` beside the
+  selftest/module root:
+  - after a hard crash (or early nonzero exit) in MOD ON or a ladder row the
+    selftest stops, writes `title=<0|1> step=<0..6> passed=<n> total=<n>` plus
+    the text `Progress saved: relaunch the container and press Run Tests to
+    continue with <next mode>`, and the launcher popup says the same;
+  - next invocation after the container relaunch loads it, skips completed
+    titles/rows, runs only the next row (one row per boot), carries the
+    cumulative passed/total counts;
+  - row passed → normal `DIAGNOSIS: <title> boots with <mode>`, resume file
+    deleted; ladder exhausted → diagnosis and resume cleared; a crash in the
+    last ladder row saves step 6 so the next boot continues with the next
+    title;
+  - delete `selftest_resume.txt` by hand for a fresh full run; it is auto-
+    deleted when the run completes. (A one-off `fresh` command-line token is
+    not implemented yet.)
+  - README updated (RETRY/bisect list now reflects the 12-29 ladder order and
+    documents resume + popup).
+  - **PC verified by simulated resume:** seeded `selftest_resume.txt` with
+    `title=1 step=2 passed=1 total=2` (x1, kLadder[1]=noXr), ran selftest 15s:
+    skipped AoK, logged `RESUMED ...`, ran only `MOD ON + noxr`, reported
+    `1 of 2 passed` + `DIAGNOSIS: The Conquerors boots with MOD ON + noxr`,
+    deleted the resume file, wrote `test_finished.txt`.
+- **Staged (Release\Deployables + E:\tmp\AOE2):** d3d9 unchanged
+  `DDDAE9B0…`; selftest
+  `A943CCCB6BA4E7AC5AB09280DAD5254AFE25A7C9C82EF8825A816D88E75760BD`
+  (158,720 B); launcher `9E9A2FFF…`; README
+  `538041205C33910AD61D4D67F95A76A33F40A4BF01E8BB75693FF783FC097F5B`
+  (13,619 B).
+- **OPEN REGRESSION (owner report, no log yet):** "we broke click entirely
+  now, trigger click is moving the map instead of selecting things, and a
+  click-and-drag should only apply in such a way it doesn't scroll the
+  screen." Not yet reproduced or logged; changes since the last known-good
+  click build are stick scroll (armed key holds + posted key messages),
+  modifier double-click (now opt-in, off by default), the PointerUpdate state
+  snapshot, crash filter and XR logs — none touches the click wire format on
+  paper. Asked owner for the match log (build line + `pointer:`/`stick:`/
+  `key-state:` lines) before guessing; also check whether a
+  `aoe2wxr_dblclick.txt` marker exists on the device.
+
+### 2026-12-29 — device logs 12:34-12:36 (build DDDAE9B0 11:24:23): resume worked; crash pinned to bind(); x1 BOOTS WITH noxr; staged 6D18642D
+
+**Owner ran the resumed test across container relaunches** (copied logs at
+12:34-12:36). Results:
+- **Resume worked across boots:** latest summary shows `RESUMED ... continuing
+  The Conquerors (1 of 2 already passed)` and ran only `MOD ON + noxr`.
+- **The Conquerors [MOD ON + noxr]: PASS** in a fresh session — dll loaded,
+  intro skipped, device, drawing, input hooks, survived 60 s; log reaches
+  `mode: TABLE (1280x1024, 51 fps)`, `composite: table up`, the click script
+  reaches match, interaction clicks arrive. **DIAGNOSIS: The Conquerors boots
+  with MOD ON + noxr.** So the game and the mod's non-XR path are fine; the
+  crash is solely in the XR client init.
+- **MOD ON and MOD ON + nohooks both crash inside `bind()`:**
+  `xr: socket() returned 280` → `xr: bind() -> fd=280 port=7872 len=16` →
+  `[crash] unhandled code=0xc0000005 addr=0D00F9A8 (nohooks: 0CE0F9A8) tid=488
+  (nohooks tid=332) ... info0=0 info1=FFFFFFFF` → no `bind() returned`.
+  `WSAStartup ok` logged `ws2_32=7B930000 wsock32=7B2C0000`; crash address is
+  not in either module (and not in main/self) — likely a Wine provider/module
+  or Box64 code region; crash offset ends F9A8 in both processes. AoK's
+  identical call succeeds (`bind() returned 0 err=0`, `bind ok on 7872`).
+- **Changes (build `6D18642D…`):**
+  - `src/xr/client.cpp`: split the post-bind log so a crash between call and
+    return is unambiguous (`xr: bind() returned %d` logged before any
+    `WSAGetLastError`), log `xr: bind modules mswsock=... wshtcpip=...
+    ntdll=... kernel32=...` just before bind to match the crash address to a
+    module.
+  - **Workaround test:** on `age2_x1` only, `XrInitThread` now logs
+    `xr: age2_x1 init delayed 3000 ms (bind crash workaround test)` and
+    `Sleep(3000)` before `XrInit()` — hypothesis: age2_x1 is still initialising
+    something (its own Winsock/DirectPlay use?) around the first Present at
+    ~3 s; AoK initialises earlier. If the delay makes MOD ON boot, we have a
+    workaround; if it still crashes, the timestamps + module bases name the
+    culprit. AoK unchanged.
+- **Staged (Release\Deployables + E:\tmp\AOE2):** d3d9
+  `6D18642D7AE5D7E8846C6195FAB1DA53E0E33884592179481DD4DE920B75292D`
+  (234,496 B); selftest `A943CCCB…` (158,720 B); launcher `9E9A2FFF…`;
+  README `53804120…`.
+- **PC verified on 6D18642D:** full matrix 0 failed of 5 — pointer x1/aok
+  94/94, menu both 11/11, transform 95/95 (x1 XR init delayed 3 s, tests
+  still pass).
+- **Owner also reports (click regression, unresolved):** "it partially seemed
+  like the laser pointer had broke, but even once it worked again briefly the
+  clicks still moved the screen-scroll more often than not with both
+  triggers." Not yet matched to a manual-play log; note the noxr selftest log
+  at 34-54 s contains raw runtime mouse L/R-down/up drags (owner trying to
+  play during the no-xr run? XR client intentionally off there, so our laser
+  pointer is disabled and WinlatorXR's own mouse is active) — need to know
+  whether the click report was from that noxr run or from normal AoK play,
+  plus the manual-play log.
+- **New feature request from owner (not built yet):** "using grip when not
+  pointing at the table lets the user freely grab and move it (yaw rotate) or
+  with two grips once a single grip started to scale it larger/smaller too" —
+  one-grip table grab when the ray is off the table (translate + yaw), plus
+  two-grip scale once a single grip started; to implement with the table
+  transform live state after the click regression is understood.
+
+### 2026-12-29 12:55 — PCVR live loop over Virtual Desktop + VDXR (relay patched -no-pointer); PC roll needs -1
+- Owner switched realtime testing to PCVR (Virtual Desktop + VDXR); canonical
+  relay D:\Daven Bigelow\Documents\GitHub\VD2XrAPI05\Release\VD2XrAPI05.exe
+  is running against the PC test copy (E:\tmp\Q3Mods\Age of Empires II).
+- **Relay double-pointer bug (local relay patch, uncommitted in VD2XrAPI05):**
+  in MODE_VR=1 + MODE_3D=0 the relay is in *mono immersive* mode, which keeps
+  its own laser/PC-mouse clicks active (log clickdbg ... mode=1, click:
+  desktop ..., drag desktop ...) while our mod also drives the cursor and
+  sends InputAPI M messages through -forward-input → every trigger press
+  produced extra/duplicate L-down/L-dbl/R-down events and cursor fights. Added
+  -no-pointer to VD2XrAPI05/src/main.cpp (skips UpdatePlanePointer and
+  UpdatePanelInteraction; presentation stays, -no-markers hides relay
+  cursor/lasers) and rebuilt Release exe
+  2E112C440C4A3185F1216D87530DF9278253B788505591A42BACC9354CFFEA28 (Dec 29
+  12:52:44). Relay now launched with -game-window "Age of Empires II
+  Expansion" -forward-input -no-pointer -no-markers -no-hotkeys -low-cpu.
+- **PC roll sign is -1, device stays +1.** PC folder was clean (no stale
+  oe2wxr_roll.txt; log showed oll sign +1 ... absent). Reason: WinlatorXR
+  displays the game frame head-locked so +1 (head-pose camera) cancels head
+  roll on device; the relay's face-locked VR quad is world-upright, so it
+  needs the world-up camera = -1. Added oe2wxr_roll.txt containing - to
+  both PC title folders only; log confirms camera: roll sign -1. Device
+  default remains +1 (do not stage the marker).
+- **Expansion default table view report:** owner says default table view is
+  wrong for Conquerors on PC; geometry logs show same defaults as AoK
+  (eye=1.50 y=0.75 w=1.60 d=1.20 near=0.55 fov=90) and ge2_x1 config
+  matches; difference is game resolution/aspect in PC copy: AoK 1920x1080
+  (16:9, FOV 121.28×90) vs x1 1280x1024 (5:4, FOV 102.68×90) — awaiting
+  owner's description/screenshot before changing anything.
+- PC folder cleanliness: only ge2_x1\aoe2wxr_table.txt (same defaults) +
+  our new roll marker; no transient markers (clicks/reerun/etc).
+
+
+### 2026-12-29 12:57 — PC-only table placement adjustment
+- Owner: table was too low and not far enough in front on PC; table is OK on
+  real hardware. Changed **PC test copy only** (E:\tmp\Q3Mods\Age of Empires
+  II\age2_x1\aoe2wxr_table.txt and top-level copy) to 	able_y=0.95 (was
+  0.75) and 	able_near=0.85 (was 0.55); live reload confirmed
+  	able: config loaded (eye=1.50 y=0.95 ... near=0.85 ...). Device staging
+  and shipped defaults untouched.

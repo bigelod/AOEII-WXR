@@ -17,6 +17,8 @@
 // Defined in d3d9_proxy.cpp: is the GAME presenting right now? False at a menu
 // (the menu stops presenting) and true in a match.
 extern "C" int AeGameIdle();
+// Defined in d3d9_proxy.cpp: 1 = a match is running, 0 = menu/modal.
+extern "C" int AeInGame();
 
 namespace wxr {
 namespace {
@@ -74,6 +76,140 @@ int EdgeMargin() {
       "the game cannot edge-scroll",
       margin);
   return margin;
+}
+
+// ----------------------------------------------------------- stick scrolling
+//
+// Owner spec (Stage 7): either thumbstick scrolls the map as HELD arrow keys -
+// both sticks do the same job, no left/right split. Delivered through the same
+// in-process key-state hooks as KeyPulse (GetKeyState / GetAsyncKeyState /
+// GetKeyboardState); never synthesised OS events (PC_INPUT.md section 3.2).
+// Deadzone default 0.20, overridable with aoe2wxr_deadzone.txt (clamped
+// 0.05..0.90). Larger-magnitude stick wins when both are deflected - never
+// sum them (two hands would fight and cancel). Quantise to the four arrow
+// keys, 8-way: diagonals hold two keys at once (boundary at 22.5 degrees).
+// Scroll speed is the game's own. Stuck-key discipline: every held arrow is
+// released on deadzone, menu/modal (AeInGame()==0), pose loss and shutdown.
+float StickDeadzone() {
+  static float dz = -1.0f;
+  if (dz >= 0.0f) return dz;
+  dz = 0.20f;
+  bool have = false;
+  char p[MAX_PATH];
+  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\aoe2wxr_deadzone.txt",
+              ModuleDir());
+  HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    char b[32] = {0};
+    DWORD got = 0;
+    ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+    CloseHandle(h);
+    const float v = (float)atof(b);
+    if (v >= 0.05f && v <= 0.90f) {
+      dz = v;
+      have = true;
+    }
+  }
+  Log("stick: deadzone %.2f (%s)", dz,
+      have ? "aoe2wxr_deadzone.txt" : "default 0.20");
+  return dz;
+}
+
+void UpdateStickScroll(const XrState& st) {
+  static int heldX = 0, heldY = 0;  // sign of each axis' held arrow key
+  auto releaseHeld = [&]() {
+    if (heldX != 0) {
+      wxr::KeyHold(heldX > 0 ? VK_RIGHT : VK_LEFT, false);
+      heldX = 0;
+    }
+    if (heldY != 0) {
+      wxr::KeyHold(heldY > 0 ? VK_UP : VK_DOWN, false);
+      heldY = 0;
+    }
+  };
+  if (!st.valid || AeInGame() == 0) {
+    releaseHeld();
+    return;
+  }
+
+  // Larger magnitude wins; ties (both zero) leave the left selected harmlessly.
+  const float lx = st.stickLeft[0], ly = st.stickLeft[1];
+  const float rx = st.stickRight[0], ry = st.stickRight[1];
+  const float l2 = lx * lx + ly * ly;
+  const float r2 = rx * rx + ry * ry;
+  float x = lx, y = ly;
+  int stick = 0;
+  if (r2 > l2) {
+    x = rx;
+    y = ry;
+    stick = 1;
+  }
+  const float mag = sqrtf(x * x + y * y);
+  const float dz = StickDeadzone();
+
+  // Hysteresis: engage at the deadzone, disengage at 80% of it, so a stick
+  // resting on the threshold cannot chatter the held keys.
+  static bool engaged = false;
+  if (!engaged) {
+    if (mag >= dz) engaged = true;
+  } else if (mag < dz * 0.8f) {
+    engaged = false;
+  }
+  if (!engaged) {
+    releaseHeld();
+    return;
+  }
+
+  // 8-way sectors centred on the four axes; diagonal sectors hold two keys.
+  int wantX = 0, wantY = 0;
+  const float ax = fabsf(x), ay = fabsf(y);
+  const float kDiag = 0.41421356f;  // tan(22.5 deg)
+  if (ay <= ax * kDiag) {
+    wantX = (x >= 0.0f) ? 1 : -1;
+  } else if (ax <= ay * kDiag) {
+    wantY = (y >= 0.0f) ? 1 : -1;
+  } else {
+    wantX = (x >= 0.0f) ? 1 : -1;
+    wantY = (y >= 0.0f) ? 1 : -1;
+  }
+
+  if (wantX != heldX) {
+    if (heldX > 0)
+      wxr::KeyHold(VK_RIGHT, false);
+    else if (heldX < 0)
+      wxr::KeyHold(VK_LEFT, false);
+    if (wantX > 0)
+      wxr::KeyHold(VK_RIGHT, true);
+    else if (wantX < 0)
+      wxr::KeyHold(VK_LEFT, true);
+    heldX = wantX;
+  }
+  if (wantY != heldY) {
+    if (heldY > 0)
+      wxr::KeyHold(VK_UP, false);
+    else if (heldY < 0)
+      wxr::KeyHold(VK_DOWN, false);
+    if (wantY > 0)
+      wxr::KeyHold(VK_UP, true);
+    else if (wantY < 0)
+      wxr::KeyHold(VK_DOWN, true);
+    heldY = wantY;
+  }
+
+  // One line per direction change (not per frame); releasing logs via the
+  // key-state hold-up lines only.
+  static int loggedX = 0, loggedY = 0;
+  if ((wantX != 0 || wantY != 0) &&
+      (wantX != loggedX || wantY != loggedY)) {
+    Log("stick: scroll %s%s%s (stick=%s x=%.2f y=%.2f mag=%.2f)",
+        wantY > 0 ? "UP" : (wantY < 0 ? "DOWN" : ""),
+        wantX != 0 && wantY != 0 ? "+" : "",
+        wantX > 0 ? "RIGHT" : (wantX < 0 ? "LEFT" : ""),
+        stick ? "right" : "left", x, y, mag);
+  }
+  loggedX = wantX;
+  loggedY = wantY;
 }
 
 // Hold a game pixel inside the frame by the edge margin. One place, so the
@@ -188,6 +324,8 @@ struct PressState {
   bool refused = false;  // press attempted while the other button was held:
                          // latched off until this button is physically released
   bool posted = false;  // channel chosen at press: true = posted, false = InputAPI
+  bool modifier = false;  // A (right hand) / X (left hand) held with the trigger:
+                          // this trigger click is a double-click (owner combo)
   int hand = -1;
   int surface = kSurfaceGround;
   int px = 0, py = 0;  // press pixel, clamped
@@ -200,6 +338,132 @@ DWORD g_lastClickMs = 0;
 int g_lastClickHand = -1;
 int g_lastClickPx = 0, g_lastClickPy = 0;
 bool g_haveLastClick = false;
+
+// --------------------------------------------------- modifier double-click
+//
+// Owner combo bindings: A + right trigger / X + left trigger produces a
+// DOUBLE-CLICK on the target. The modifier belongs to the hand that owns the
+// pointer - holding A while the OTHER hand triggers must not double-click.
+// A double-click is timing, not a message: the first click is the normal
+// physical press/release, and a second synthetic press/release is sent at the
+// same pixel after a gap (aoe2wxr_dblgap_ms.txt, default 150 ms, 30..1000).
+// Only the InputAPI (match) channel gets the synthetic second click; menus
+// use posted messages and do not need double-click.
+int DoubleClickGapMs() {
+  static int gap = -1;
+  if (gap >= 0) return gap;
+  gap = 150;
+  bool have = false;
+  char p[MAX_PATH];
+  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\aoe2wxr_dblgap_ms.txt",
+              ModuleDir());
+  HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    char b[32] = {0};
+    DWORD got = 0;
+    ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+    CloseHandle(h);
+    const int v = atoi(b);
+    if (v >= 30 && v <= 1000) {
+      gap = v;
+      have = true;
+    }
+  }
+  Log("pointer: synthetic double-click gap %d ms (%s)", gap,
+      have ? "aoe2wxr_dblgap_ms.txt" : "default 150");
+  return gap;
+}
+
+// Owner 2026-12-29: the modifier double-click combo works on device but is
+// NOT wanted as a launch default ("we don't want to keep that shortcut at
+// launch"). Opt in with aoe2wxr_dblclick.txt; absent = A/X + trigger is an
+// ordinary trigger click. Checked per trigger press (cheap file attribute
+// read) so a marker can be toggled without relaunching - which is also how
+// pc_test exercises both states. Logged only when the state changes.
+bool ModifierDoubleClickEnabled() {
+  char p[MAX_PATH];
+  _snprintf_s(p, sizeof(p), _TRUNCATE, "%s\\aoe2wxr_dblclick.txt", ModuleDir());
+  const bool on = GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES;
+  static int lastLogged = -1;
+  if ((int)on != lastLogged) {
+    lastLogged = on ? 1 : 0;
+    Log("pointer: modifier double-click %s (aoe2wxr_dblclick.txt %s)",
+        on ? "ON" : "OFF (default - A/X + trigger is a normal click)",
+        on ? "present" : "absent");
+  }
+  return on;
+}
+
+void SendInputApiState(bool l, bool r);
+void SendButtonsInputApi();
+
+// True between the down and up of a synthetic double-click's second click;
+// keeps the left button latched in composed messages even if another button
+// changes state during the ~50 ms hold.
+bool g_synthLeftDown = false;
+
+struct PendingDouble {
+  bool active = false;
+  bool downSent = false;
+  DWORD when = 0;
+  int px = 0, py = 0;
+};
+PendingDouble g_dbl;
+
+void ScheduleDoubleClick(int px, int py) {
+  g_dbl.active = true;
+  g_dbl.downSent = false;
+  g_dbl.when = GetTickCount() + (DWORD)DoubleClickGapMs();
+  g_dbl.px = px;
+  g_dbl.py = py;
+  Log("pointer: double-click modifier - synthetic second click queued at "
+      "(%d,%d) in %d ms",
+      px, py, DoubleClickGapMs());
+}
+
+void CancelDoubleClick(const char* why) {
+  if (!g_dbl.active) return;
+  if (g_dbl.downSent) {
+    g_synthLeftDown = false;
+    SendButtonsInputApi();
+  }
+  g_dbl.active = false;
+  g_dbl.downSent = false;
+  Log("pointer: synthetic double-click cancelled (%s)", why);
+}
+
+void ServiceDoubleClick() {
+  if (!g_dbl.active) return;
+  const DWORD now = GetTickCount();
+  if ((LONG)(now - g_dbl.when) < 0) return;
+  if (!g_dbl.downSent) {
+    if (g_press[0].held || g_press[1].held) {
+      if ((LONG)(now - g_dbl.when) > 400) {
+        Log("pointer: synthetic double-click dropped - another press is held");
+        g_dbl.active = false;
+      }
+      return;
+    }
+    if (AeGameIdle() != 0) {
+      CancelDoubleClick("game left the match channel");
+      return;
+    }
+    DriveGameCursor(g_dbl.px, g_dbl.py);
+    g_synthLeftDown = true;
+    SendButtonsInputApi();
+    g_dbl.downSent = true;
+    g_dbl.when = now + 50;  // hold like the runtime's own click
+    Log("pointer: synthetic double-click down at (%d,%d)", g_dbl.px,
+        g_dbl.py);
+  } else {
+    g_synthLeftDown = false;
+    SendButtonsInputApi();
+    g_dbl.active = false;
+    g_dbl.downSent = false;
+    Log("pointer: synthetic double-click up at (%d,%d)", g_dbl.px, g_dbl.py);
+  }
+}
 
 int EffectiveSurface() { return g_hit.valid ? g_hit.surface : g_lastSurface; }
 
@@ -227,11 +491,9 @@ SOCKET InputApiSocket() {
 // One composed InputAPI message from both buttons' live states. Called after
 // every change of an InputAPI-channel button; the all-false form is the
 // release the runtime expects (buttons latch until it arrives).
-void SendButtonsInputApi() {
+void SendInputApiState(bool l, bool r) {
   const SOCKET sock = InputApiSocket();
   if (sock == INVALID_SOCKET) return;
-  const bool l = g_press[0].held && !g_press[0].posted;
-  const bool r = g_press[1].held && !g_press[1].posted;
   char msg[64];
   _snprintf_s(msg, sizeof(msg), _TRUNCATE, "M,%s,%s,false,false,false",
               l ? "true" : "false", r ? "true" : "false");
@@ -244,6 +506,13 @@ void SendButtonsInputApi() {
                          sizeof(to)) != SOCKET_ERROR;
   Log("inputapi: buttons L=%d R=%d %s", l ? 1 : 0, r ? 1 : 0,
       ok ? "sent" : "FAILED");
+}
+
+void SendButtonsInputApi() {
+  const bool l =
+      (g_press[0].held && !g_press[0].posted) || g_synthLeftDown;
+  const bool r = g_press[1].held && !g_press[1].posted;
+  SendInputApiState(l, r);
 }
 
 // Posted-message button edge, for menus (see the channel note above). The
@@ -342,13 +611,22 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     b.handPos[1] = hp.p[1];
     b.handPos[2] = hp.p[2];
     b.posted = (AeGameIdle() != 0);
+    // Owner combo: A (right hand) + right trigger, X (left hand) + left
+    // trigger -> double-click. Opt-in only (aoe2wxr_dblclick.txt; owner
+    // 2026-12-29 does not want it as a launch default). The modifier belongs
+    // to the hand that owns the pointer; a posted (menu) click never
+    // synthesises a double-click.
+    b.modifier = (which == 0) && !b.posted &&
+                 (hand == 1 ? Pressed(st, 10) : Pressed(st, 8)) &&
+                 ModifierDoubleClickEnabled();
     b.held = true;
     b.dragging = false;
     b.downMs = tick;
     ButtonDownSend(which);
-    Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s",
+    Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s%s",
         right ? "RIGHT" : "LEFT", SurfaceName(b.surface), px, py,
-        b.posted ? "POSTED" : "INPUTAPI", dbl ? " (double-click window)" : "");
+        b.posted ? "POSTED" : "INPUTAPI", dbl ? " (double-click window)" : "",
+        b.modifier ? " (double-click modifier)" : "");
     return;
   }
 
@@ -394,6 +672,7 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
       g_haveLastClick = true;
       Log("pointer: %s click released at press pixel (%d,%d) surface=%s",
           right ? "RIGHT" : "LEFT", b.px, b.py, SurfaceName(b.surface));
+      if (b.modifier && !b.posted) ScheduleDoubleClick(b.px, b.py);
     } else {
       Log("pointer: %s drag released at (%d,%d)", right ? "RIGHT" : "LEFT",
           ux, uy);
@@ -618,11 +897,23 @@ void PointerUpdate() {
   // exactly the case where somebody else is moving the cursor.
   MaintainCursorClip();
 
-  const XrState& st = XrGetState();
+  // Snapshot, not a reference: the receive thread overwrites g_state
+  // asynchronously, and a mid-frame change between choosing the active hand
+  // and seeing the trigger go down made a right-trigger press use the stale
+  // left hand (caught by the pc_test double-click check, 2026-12-29).
+  const XrState st = XrGetState();
   if (!st.valid) {
+    UpdateStickScroll(st);  // releases any held arrow keys
+    if (g_dbl.active) CancelDoubleClick("pose stream lost");
     ReleaseAllPresses("pose stream lost");
     return;
   }
+
+  // Either thumbstick scrolls the map as held arrow keys (only in a match;
+  // menus/modals release the keys). KeyHoldRepeat posts the message-queue
+  // auto-repeat for a key that is still held (base game reads arrows there).
+  UpdateStickScroll(st);
+  KeyHoldRepeat();
 
   // One owner at a time: a held trigger or grip holds it. Right wins if both
   // are down, which is arbitrary but stable - and a stable owner is worth more
@@ -660,6 +951,9 @@ void PointerUpdate() {
   // until then grip's press machine is right-click with drag, like trigger.
   UpdatePress(0, Pressed(st, 18) || Pressed(st, 7), st, active);
   UpdatePress(1, Pressed(st, 12) || Pressed(st, 0), st, active);
+
+  // A modifier double-click's second synthetic click (after its gap).
+  ServiceDoubleClick();
 
   // Right stick click -> idle villager (tap) or Town Center (hold).
   //

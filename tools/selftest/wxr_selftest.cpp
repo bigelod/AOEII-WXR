@@ -39,6 +39,16 @@ char g_root[MAX_PATH] = {0};
 int g_waitSeconds = 45;
 bool g_onDevice = false;
 
+// Result of the last RunOne, for the main loop's post-crash handling: a hard
+// crash can leave the container's D3D/DXVK state unusable for later runs
+// (measured 2026-12-29: Conquerors MOD ON crashed in the XR init thread and
+// every later row then stalled inside CreateDevice, including passive - which
+// works in a fresh session via the launcher's Launch un-modded). In that case
+// run no ladder and say so instead of blaming the game.
+DWORD g_lastExitCode = 0;
+bool g_lastEarlyDeath = false;
+bool g_lastCrashLine = false;
+
 // The game switches the PRIMARY display to its own mode (800x600 measured)
 // even with a windowed device, and killing it leaves the desktop there.
 // Capture once, restore after every run.
@@ -75,12 +85,14 @@ bool FileExists(const char* p) {
 }
 
 // ------------------------------------------------------------------ modes
-// The bisect ladder. Each step changes ONE variable from the previous:
+// The bisect ladder (2026-12-29: noxr/nopump are single-variable rows in
+// NORMAL mode, not nested under nohooks - the nohooks row itself now stalls
+// before first Present on age2_x1, so nesting hid the runtime question):
 //   kNormal   everything on (freerun pump on, as in normal play)
 //   kNoHooks  input IAT hooks off
-//   kNoSkip   + skip/EULA threads off (noskip marker)
-//   kNoXr     + XR client off (idle pump only)
-//   kNoPump   + idle pump off (XR client only)
+//   kNoXr     XR client off (idle pump only), everything else normal
+//   kNoPump   idle pump off (XR client only), everything else normal
+//   kNoSkip   nohooks + skip/EULA threads off (noskip marker)
 //   kPassive  logging only (control: no hooks, no XrApi, no draw, no pump)
 enum class Mode { kNormal, kNoHooks, kNoSkip, kNoXr, kNoPump, kPassive };
 
@@ -89,8 +101,8 @@ const char* ModeName(Mode m) {
     case Mode::kNormal: return "on";
     case Mode::kNoHooks: return "nohooks";
     case Mode::kNoSkip: return "nohooks+noskip";
-    case Mode::kNoXr: return "nohooks+noskip+noxr";
-    case Mode::kNoPump: return "nohooks+noskip+nopump";
+    case Mode::kNoXr: return "noxr";
+    case Mode::kNoPump: return "nopump";
     case Mode::kPassive: return "passive";
   }
   return "?";
@@ -101,12 +113,16 @@ const char* ModeLabel(Mode m) {
     case Mode::kNormal: return "MOD ON";
     case Mode::kNoHooks: return "MOD ON + nohooks";
     case Mode::kNoSkip: return "MOD ON + nohooks + noskip";
-    case Mode::kNoXr: return "MOD ON + nohooks + noskip + noxr";
-    case Mode::kNoPump: return "MOD ON + nohooks + noskip + nopump";
+    case Mode::kNoXr: return "MOD ON + noxr";
+    case Mode::kNoPump: return "MOD ON + nopump";
     case Mode::kPassive: return "MOD OFF (passive)";
   }
   return "?";
 }
+
+// Ladder order (step 1..5 = index 0..4).
+const Mode kLadder[5] = {Mode::kNoHooks, Mode::kNoXr, Mode::kNoPump,
+                         Mode::kNoSkip, Mode::kPassive};
 
 // ---------------------------------------------------------------- 6DOF sweep
 volatile LONG g_poseRun = 0;
@@ -306,10 +322,8 @@ void ApplyMode(const char* dir, Mode m) {
   DeleteTransientMarkers(dir);
   SetMarker(dir, "aoe2wxr_freerun.txt", m != Mode::kPassive);
   SetMarker(dir, "aoe2wxr_nohooks.txt",
-            m == Mode::kNoHooks || m == Mode::kNoSkip || m == Mode::kNoXr ||
-                m == Mode::kNoPump);
-  SetMarker(dir, "aoe2wxr_noskip.txt",
-            m == Mode::kNoSkip || m == Mode::kNoXr || m == Mode::kNoPump);
+            m == Mode::kNoHooks || m == Mode::kNoSkip);
+  SetMarker(dir, "aoe2wxr_noskip.txt", m == Mode::kNoSkip);
   SetMarker(dir, "aoe2wxr_noxr.txt", m == Mode::kNoXr);
   SetMarker(dir, "aoe2wxr_nopump.txt", m == Mode::kNoPump);
   SetMarker(dir, "aoe2wxr_passive.txt", m == Mode::kPassive);
@@ -372,6 +386,9 @@ void CleanupXrSession() {
 bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
             bool* installed) {
   *installed = true;
+  g_lastExitCode = 0;
+  g_lastEarlyDeath = false;
+  g_lastCrashLine = false;
   char exe[MAX_PATH], dir[MAX_PATH], log[MAX_PATH];
   BuildPath(exe, sizeof(exe), t.relExe);
   if (!FileExists(exe)) {
@@ -417,15 +434,18 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
 
   const DWORD deadline = GetTickCount() + (DWORD)g_waitSeconds * 1000;
   bool alive = true;
+  DWORD exitCode = 0;
   while (GetTickCount() < deadline) {
     if (WaitForSingleObject(pi.hProcess, 200) != WAIT_TIMEOUT) {
       alive = false;
+      GetExitCodeProcess(pi.hProcess, &exitCode);
       break;
     }
   }
   if (alive) {
     TerminateProcess(pi.hProcess, 0);
     WaitForSingleObject(pi.hProcess, 3000);
+    GetExitCodeProcess(pi.hProcess, &exitCode);
   }
   if (sweep) InterlockedExchange(&g_poseRun, 0);
   CloseHandle(pi.hThread);
@@ -498,13 +518,19 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
   // clean shutdown, old logic reported CRASHED + false diagnosis).
   const bool cleanExit = Has(text, "shutdown");
   const bool survived = alive || cleanExit;
+  g_lastExitCode = exitCode;
+  g_lastEarlyDeath = !alive && !cleanExit;
+  g_lastCrashLine = Has(text, "[crash]");
+  const bool xrSkipped = Has(text, "XR client skipped");
+  const bool pumpSkipped = Has(text, "idle pump skipped");
   bool ok = dllLoaded && device && firstFrame && survived && creates < 10;
   if (mode == Mode::kPassive) {
     ok = ok && isPassive && !inputHooks && !xrClient && !drew;
   } else if (mode == Mode::kNoXr) {
-    ok = ok && hooksDisabled && !isPassive && !xrClient && drew;
-  } else if (mode == Mode::kNoHooks || mode == Mode::kNoSkip ||
-             mode == Mode::kNoPump) {
+    ok = ok && inputHooks && !isPassive && !xrClient && xrSkipped && drew;
+  } else if (mode == Mode::kNoPump) {
+    ok = ok && inputHooks && !isPassive && xrClient && pumpSkipped && drew;
+  } else if (mode == Mode::kNoHooks || mode == Mode::kNoSkip) {
     ok = ok && hooksDisabled && !isPassive && xrClient && drew;
   } else {
     ok = ok && introSkipped && drew && xrClient && inputHooks && posesOk;
@@ -521,18 +547,29 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
   if (mode == Mode::kNormal && !drew) add(" no-draw");
   if (mode == Mode::kNormal && !xrClient) add(" no-xr-client");
   if (mode == Mode::kNormal && !inputHooks) add(" no-input-hooks");
-  if ((mode == Mode::kNoHooks || mode == Mode::kNoSkip ||
-       mode == Mode::kNoXr || mode == Mode::kNoPump) &&
-      !hooksDisabled)
+  if ((mode == Mode::kNoHooks || mode == Mode::kNoSkip) && !hooksDisabled)
     add(" nohooks-ignored");
   if (mode == Mode::kNoXr && xrClient) add(" noxr-ignored");
+  if (mode == Mode::kNoXr && !inputHooks) add(" no-input-hooks");
   if (mode == Mode::kNoPump) {
     if (!xrClient) add(" no-xr-client");
+    if (!inputHooks) add(" no-input-hooks");
   }
   if (mode == Mode::kPassive && !isPassive) add(" not-passive");
   if (mode == Mode::kPassive && (inputHooks || xrClient || drew))
     add(" passive-was-not");
   if (mode == Mode::kNormal && !posesOk) add(" pose-not-reached-or-not-moved");
+
+  char surviv[96];
+  if (alive)
+    _snprintf_s(surviv, sizeof(surviv), _TRUNCATE,
+                "PASS (alive at deadline, killed; code=0x%08lx)", exitCode);
+  else if (cleanExit)
+    _snprintf_s(surviv, sizeof(surviv), _TRUNCATE,
+                "clean exit (code=0x%08lx)", exitCode);
+  else
+    _snprintf_s(surviv, sizeof(surviv), _TRUNCATE,
+                "FAIL (exited early, code=0x%08lx)", exitCode);
 
   _snprintf_s(report, cap, _TRUNCATE,
               "%s  [%s]\r\n"
@@ -547,8 +584,7 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
               "  VERDICT: %s%s\r\n",
               t.label, ModeLabel(mode),
               dllLoaded ? "PASS" : "FAIL",
-              (mode == Mode::kNoSkip || mode == Mode::kNoXr ||
-               mode == Mode::kNoPump)
+              (mode == Mode::kNoSkip)
                   ? (introSkipped ? "skipped?!" : "off (expected)")
                   : (introSkipped ? "PASS" : "FAIL"),
               device ? "PASS" : "FAIL",
@@ -556,10 +592,89 @@ bool RunOne(const Target& t, Mode mode, char* report, size_t cap,
               drew ? "PASS" : "none",
               xrClient ? "present" : "none",
               inputHooks ? "INSTALLED" : "none",
-              poseState, pr.lines, rollSpan, pr.fwdSpan,
-              alive ? "PASS" : (cleanExit ? "clean exit" : "FAIL"),
+              poseState, pr.lines, rollSpan, pr.fwdSpan, surviv,
               ok ? "PASS" : "FAIL", ok ? "" : why);
   return ok;
+}
+
+// ---------------------------------------------------------- resume state
+//
+// A hard crash can poison the container's D3D state, so the only safe way to
+// continue the bisect is one run per container boot: the selftest saves where
+// it got to in selftest_resume.txt, and the next invocation (after the owner
+// relaunches the container and presses Run Tests again) continues from the
+// next row instead of re-running the crashing one. Deleted once the run
+// completes (every title either passed or exhausted its rows). The
+// "step" encoding is: 0 = MOD ON; 1..5 = kLadder[step-1]; 6 = title
+// exhausted (no rows left).
+struct ResumeState {
+  bool active = false;
+  int title = 0;
+  int step = 0;
+  int passed = 0;
+  int total = 0;
+};
+
+void ResumePath(char* out, size_t cap) {
+  _snprintf_s(out, cap, _TRUNCATE, "%s\\selftest_resume.txt", g_root);
+}
+
+bool LoadResume(ResumeState& r) {
+  char path[MAX_PATH];
+  ResumePath(path, sizeof(path));
+  HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  char b[256] = {0};
+  DWORD got = 0;
+  ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+  CloseHandle(h);
+  int t = -1, s = -1, p = -1, tot = -1;
+  char* line = b;
+  while (line && *line) {
+    char* nl = strpbrk(line, "\r\n");
+    if (nl) *nl = 0;
+    if (strncmp(line, "title=", 6) == 0) t = atoi(line + 6);
+    else if (strncmp(line, "step=", 5) == 0) s = atoi(line + 5);
+    else if (strncmp(line, "passed=", 7) == 0) p = atoi(line + 7);
+    else if (strncmp(line, "total=", 6) == 0) tot = atoi(line + 6);
+    line = nl ? nl + 1 : NULL;
+  }
+  if (t < 0 || t > 1 || s < 0 || s > 6 || p < 0 || tot < 0) return false;
+  r.active = true;
+  r.title = t;
+  r.step = s;
+  r.passed = p;
+  r.total = tot;
+  return true;
+}
+
+void SaveResume(int title, int step, int passed, int total) {
+  ResumeState r;
+  r.active = true;
+  r.title = title;
+  r.step = step;
+  r.passed = passed;
+  r.total = total;
+  char path[MAX_PATH];
+  ResumePath(path, sizeof(path));
+  char text[128];
+  _snprintf_s(text, sizeof(text), _TRUNCATE,
+              "title=%d\r\nstep=%d\r\npassed=%d\r\ntotal=%d\r\n", title, step,
+              passed, total);
+  HANDLE h = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    DWORD n = 0;
+    WriteFile(h, text, (DWORD)strlen(text), &n, NULL);
+    CloseHandle(h);
+  }
+}
+
+void ClearResume() {
+  char path[MAX_PATH];
+  ResumePath(path, sizeof(path));
+  DeleteFileA(path);
 }
 
 }  // namespace
@@ -590,6 +705,15 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
   char* slash = strrchr(g_root, '\\');
   if (slash) *slash = 0;
 
+  // Signal file for the launcher's completion popup. Never let a previous
+  // run's leftover fire an instant popup for this run.
+  {
+    char stale[MAX_PATH];
+    _snprintf_s(stale, sizeof(stale), _TRUNCATE, "%s\\test_finished.txt",
+                g_root);
+    DeleteFileA(stale);
+  }
+
   char note[1024] = {0};
   {
     char dirs[2][MAX_PATH];
@@ -617,40 +741,90 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
   WSAStartup(MAKEWORD(2, 2), &wsa);
   WriteVersionFile();
 
+  ResumeState resume;
+  const bool resumed = LoadResume(resume);
+
   char summary[16384] = {0};
   strcat_s(summary, sizeof(summary), note);
-  int passed = 0, total = 0;
+  if (resumed) {
+    char line[256];
+    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                "RESUMED after an earlier crash: continuing %s (%d of %d "
+                "already passed)\r\n\r\n",
+                g_targets[resume.title].label, resume.passed, resume.total);
+    strcat_s(summary, sizeof(summary), line);
+  }
+  int passed = resumed ? resume.passed : 0;
+  int total = resumed ? resume.total : 0;
+  bool stoppedForCrash = false;
   for (int i = 0; i < 2; ++i) {
+    if (resumed && i < resume.title) continue;  // handled in an earlier boot
+    const bool resumedHere = resumed && i == resume.title;
+    const int startStep = resumedHere ? resume.step : 0;
+    if (startStep >= 6) continue;  // title exhausted in an earlier boot
+
     char exe[MAX_PATH];
     BuildPath(exe, sizeof(exe), g_targets[i].relExe);
     if (!FileExists(exe)) {
       strcat_s(summary, sizeof(summary), "one title not installed - skipped\r\n\r\n");
       continue;
     }
-    ++total;
+    if (!resumedHere) ++total;
 
-    char report[1600];
-    bool installed = true;
-    bool ok = RunOne(g_targets[i], Mode::kNormal, report, sizeof(report),
-                     &installed);
-    strcat_s(summary, sizeof(summary), report);
-    strcat_s(summary, sizeof(summary), "\r\n");
-    if (ok) {
-      ++passed;
-      continue;
+    int ladderStart = 0;
+    if (startStep == 0) {
+      char report[1600];
+      bool installed = true;
+      bool ok = RunOne(g_targets[i], Mode::kNormal, report, sizeof(report),
+                       &installed);
+      strcat_s(summary, sizeof(summary), report);
+      strcat_s(summary, sizeof(summary), "\r\n");
+      if (ok) {
+        ++passed;
+        ClearResume();
+        continue;
+      }
+
+      // A hard crash (or an early death with a nonzero code) can poison the
+      // container's D3D/DXVK state for every later process in this session: on
+      // 2026-12-29 Conquerors MOD ON crashed in the XR init thread (0xC0000005)
+      // and all five ladder rows, including passive, then stalled inside
+      // CreateDevice - while Launch un-modded (passive) boots fine in a fresh
+      // session. Save where to resume and stop this boot's testing.
+      if (g_lastCrashLine || (g_lastEarlyDeath && g_lastExitCode != 0)) {
+        SaveResume(i, 1, passed, total);
+        char line[512];
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "DIAGNOSIS: %s MOD ON failed early (code=0x%08lx%s). "
+                    "A hard crash can leave the container's D3D state unusable "
+                    "for later runs in this session (passive then stalls in "
+                    "CreateDevice even though Launch un-modded works fresh). "
+                    "Progress saved: relaunch the container and press Run "
+                    "Tests to continue with %s.\r\n\r\n",
+                    g_targets[i].label, g_lastExitCode,
+                    g_lastCrashLine ? ", [crash] line in the log" : "",
+                    ModeLabel(kLadder[0]));
+        strcat_s(summary, sizeof(summary), line);
+        stoppedForCrash = true;
+        break;
+      }
+
+      strcat_s(summary, sizeof(summary),
+               "MOD ON failed - bisecting (nohooks, then noxr, then nopump, "
+               "then nohooks+noskip, then passive)...\r\n\r\n");
+    } else {
+      ladderStart = startStep - 1;
+      char line[256];
+      _snprintf_s(line, sizeof(line), _TRUNCATE,
+                  "Continuing the bisect from %s (earlier rows are in the "
+                  "earlier run's logs/summary).\r\n\r\n",
+                  ModeLabel(kLadder[ladderStart]));
+      strcat_s(summary, sizeof(summary), line);
     }
 
-    // Automatic bisect (one variable per step). Failing runs exit early on
-    // process death, so this ladder is cheap when it matters most.
-    strcat_s(summary, sizeof(summary),
-             "MOD ON failed - bisecting (nohooks, then +noskip, then "
-             "+noxr / +nopump, then passive)...\r\n\r\n");
-    static const Mode kLadder[5] = {Mode::kNoHooks, Mode::kNoSkip,
-                                    Mode::kNoXr, Mode::kNoPump,
-                                    Mode::kPassive};
     const char* diagnosis = "boots in NO configuration (incl. passive) - "
                             "problem is below the mod (container/game files)";
-    for (int k = 0; k < 5; ++k) {
+    for (int k = ladderStart; k < 5; ++k) {
       char rep[1600];
       bool inst2 = true;
       const bool ok2 = RunOne(g_targets[i], kLadder[k], rep, sizeof(rep), &inst2);
@@ -663,14 +837,50 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
                     ModeLabel(kLadder[k]));
         strcat_s(summary, sizeof(summary), line);
         diagnosis = nullptr;
+        ClearResume();
+        break;
+      }
+      if (g_lastCrashLine || (g_lastEarlyDeath && g_lastExitCode != 0)) {
+        const int nextStep = k + 2;  // kLadder[k] is step k+1; next is k+2
+        char line[512];
+        if (nextStep <= 5) {
+          SaveResume(i, nextStep, passed, total);
+          _snprintf_s(line, sizeof(line), _TRUNCATE,
+                      "DIAGNOSIS: %s %s failed early (code=0x%08lx%s). "
+                      "Progress saved: relaunch the container and press Run "
+                      "Tests to continue with %s.\r\n\r\n",
+                      g_targets[i].label, ModeLabel(kLadder[k]), g_lastExitCode,
+                      g_lastCrashLine ? ", [crash] line in the log" : "",
+                      ModeLabel(kLadder[nextStep - 1]));
+        } else {
+          // Last row for this title crashed; move on to the next title on the
+          // next boot (or clear if this was the last title).
+          if (i + 1 < 2)
+            SaveResume(i, 6, passed, total);
+          else
+            ClearResume();
+          _snprintf_s(line, sizeof(line), _TRUNCATE,
+                      "DIAGNOSIS: %s %s failed early (code=0x%08lx%s) - the "
+                      "last configuration for this title. %s\r\n\r\n",
+                      g_targets[i].label, ModeLabel(kLadder[k]), g_lastExitCode,
+                      g_lastCrashLine ? ", [crash] line in the log" : "",
+                      i + 1 < 2
+                          ? "Progress saved: relaunch the container and press "
+                            "Run Tests to continue with the next title."
+                          : "Relaunch the container before testing again.");
+        }
+        strcat_s(summary, sizeof(summary), line);
+        stoppedForCrash = true;
         break;
       }
     }
+    if (stoppedForCrash) break;
     if (diagnosis) {
       char line[320];
       _snprintf_s(line, sizeof(line), "DIAGNOSIS: %s %s\r\n\r\n",
                   g_targets[i].label, diagnosis);
       strcat_s(summary, sizeof(summary), line);
+      ClearResume();
     }
   }
 
@@ -699,5 +909,42 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmdLine, int) {
     CloseHandle(h);
   }
   OutputDebugStringA(message);
+
+  // Short completion note for the launcher's popup: the headline result and
+  // any DIAGNOSIS lines, not the whole per-run report (still in
+  // selftest_summary.txt). Written last, as the run's final act.
+  {
+    char fin[2048];
+    _snprintf_s(fin, sizeof(fin), _TRUNCATE,
+                "AOEII-WXR self test finished\r\n"
+                "%d of %d titles passed (normal mode)\r\n"
+                "device=%s  per-title wait=%ds\r\n",
+                passed, total, g_onDevice ? "yes" : "no", g_waitSeconds);
+    if (stoppedForCrash)
+      strcat_s(fin, sizeof(fin),
+               "Progress saved: relaunch the container and press Run Tests "
+               "to continue.\r\n");
+    const char* p = summary;
+    while ((p = strstr(p, "DIAGNOSIS:")) != NULL) {
+      const char* nl = strchr(p, '\r');
+      if (!nl) nl = strchr(p, '\n');
+      const size_t len = nl ? (size_t)(nl - p) : strlen(p);
+      if (len + 4 < sizeof(fin) - strlen(fin)) {
+        strncat_s(fin, sizeof(fin), p, len);
+        strcat_s(fin, sizeof(fin), "\r\n");
+      }
+      p += 10;
+    }
+    strcat_s(fin, sizeof(fin), "Full report: selftest_summary.txt\r\n");
+
+    _snprintf_s(path, sizeof(path), "%s\\test_finished.txt", g_root);
+    HANDLE fh = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh != INVALID_HANDLE_VALUE) {
+      DWORD n = 0;
+      WriteFile(fh, fin, (DWORD)strlen(fin), &n, NULL);
+      CloseHandle(fh);
+    }
+  }
   return (total > 0 && passed == total) ? 0 : 1;
 }

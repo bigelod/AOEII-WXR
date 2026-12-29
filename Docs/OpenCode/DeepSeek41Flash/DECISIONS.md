@@ -5,6 +5,30 @@ decisions supersede older text where they conflict (noted inline). This is the
 record of what was decided; reasoning and evidence are in `WORKLOG.md` and
 `STATE_OF_PLAY.md`.
 
+## 2026-12-29 — owner answers while testing build 1EEA0B4C on device
+
+- **Roll default +1 confirmed on device** (owner: "roll is good on first test
+  with AoE2 normal"). The `-1` mirror stays an A-B marker only.
+- **Thumbstick scroll confirmed:** both sticks scroll the map; direction
+  correct (+Y = up, +X = right); 0.20 deadzone feels good.
+- **Modifier double-click:** works in game (A + right trigger / X + left
+  trigger), gap 150 ms works — **but must NOT be a launch default** ("we don't
+  want to keep that shortcut at launch"). Now opt-in via
+  `aoe2wxr_dblclick.txt`; absent = plain trigger click. Keep 150 ms default.
+- **In-game table/VR menu opener: radial sector** (supersedes the recorded
+  both-stick click). Which radial/hand and sector is TBD when slice B starts.
+- **Grip deselect rule: release without movement** (priority radial-open >
+  moving panel > deselect).
+- **Table default ownership: shipped `aoe2wxr_table.txt` + in-game Save**
+  (launcher stays read-only).
+- **Modal auto-dismiss: EULA only** (keep current).
+- **2D flash: not seen** on this run (settled for now).
+- **Base game (empires2) Quest test: after Conquerors boots.**
+- **Root `CLAUDE.md`: amended to note both stacks** — desktop pin cnc-ddraw
+  7.1.0.0/direct3d9/nonexclusive; measured device Dd7to9 exclusive fullscreen
+  1280×1024.
+- **FutureGames shared-layer boundary: after Milestone 6** (unchanged).
+
 ## Device and display
 
 - **Whatever the container does, we mimic on the PC.** If a setting cannot be
@@ -39,11 +63,14 @@ record of what was decided; reasoning and evidence are in `WORKLOG.md` and
   running match = table. State is resolution + presenting: menu/movie width
   <1280; sustained presenting (>20 fps >2 s) at 800–1279 wide is a match
   (2026-12-08 fix for 800×600-configured matches).
-- **Roll sign:** `aoe2wxr_roll.txt` default −1 (`composite.cpp`); `1` is the
-  alternate. The launcher now has a `Table roll: flip sign to +1` checkbox
-  that writes/removes the marker in both title folders before launch and Run
-  Tests, so the sign can be chosen at startup without editing a file on the
-  headset (verified by PC UI test 2026-12-18).
+- **Roll sign (corrected 2026-12-29):** default is **+1** (`composite.cpp`) —
+  the camera takes the head's own up vector, table stays level in the world.
+  `aoe2wxr_roll.txt` first byte '-' selects −1 (mirror; table rolls WITH the
+  head — owner report 2026-12-29 on the 9956F247 device run with -1 really
+  active). The launcher checkbox is now `Table roll: mirror to -1 (unchecked
+  = default +1)` and writes/removes the marker in both title folders. The
+  2026-12-19 "default −1 confirmed" note was made while +1 was actually
+  active from a stale marker=1 (old log text misreported it as absent).
 - **The 3D render stays.** The table/6DOF presentation is the default; the
   finished image is counter-rolled as a whole (roll sign default −1,
   `aoe2wxr_roll.txt` overrides / launcher checkbox chooses; owner A/B under way

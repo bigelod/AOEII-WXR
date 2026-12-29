@@ -251,6 +251,7 @@ HWND CursorHookGameWindow() { return g_wnd; }
 void CursorHookLogModules(const char* when) {
   // Only the modules that could own the mouse or the movies. A full list is
   // noise; the question is narrow.
+  Log("modules: snapshot begin (%s)", when);
   static const char* kInteresting[] = {"dinput", "ddraw", "d3d9",
                                        "quartz", "avifil32", "dsound",
                                        "dplayx", "winmm", NULL};

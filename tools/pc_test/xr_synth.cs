@@ -152,6 +152,17 @@ public class XrSynth
         }
     }
 
+    // Both sticks in one packet, so "larger magnitude wins" cannot be
+    // observed half-applied between two updates.
+    public void SetSticks(float lx, float ly, float rx, float ry)
+    {
+        lock (stateLock)
+        {
+            sticks[0] = lx; sticks[1] = ly;
+            sticks[2] = rx; sticks[3] = ry;
+        }
+    }
+
     // XrApi hand position p (head-centred, metres). The mod adds eyeHeight to
     // p.y and flips z: pointer origin = (p.x, p.y + eyeHeight, -p.z).
     public void SetHandPos(bool right, float x, float y, float z)

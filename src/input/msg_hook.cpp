@@ -55,14 +55,21 @@ struct Pulse {
 };
 Pulse g_pulses[8] = {0};
 
-// True while vk is being held.
+// Continuously held keys (thumbstick map scroll), set/cleared by the caller.
+// Separate from the timed pulses because these have no expiry: the stick's
+// own state is the clock, and the caller guarantees release.
+volatile LONG g_hold[256] = {0};
+DWORD g_holdLastPost[256] = {0};  // last WM_KEYDOWN post for auto-repeat
+
+// True while vk is being held (by a timed pulse or by KeyHold).
 //
-// The hold expires by CLOCK, not by calls. It was a countdown consumed by
+// The pulse hold expires by CLOCK, not by calls. It was a countdown consumed by
 // GetKeyboardState at first, which is a trap: a game that reads keys through
 // GetAsyncKeyState alone would never consume it and the key would be held for
 // the rest of the session. Time is the only thing all three APIs agree on.
 bool PulseHeld(int vk) {
   const int k = vk & 0xFF;
+  if (k >= 0 && k < 256 && g_hold[k] != 0) return true;
   const DWORD now = GetTickCount();
   for (int i = 0; i < 8; ++i)
     if (g_pulses[i].vk == k && (LONG)(g_pulses[i].until - now) > 0) return true;
@@ -309,6 +316,15 @@ BOOL WINAPI Hooked_GetKeyboardState(PBYTE out) {
         out[k] = 0;
       }
     }
+    // Continuously held keys (stick-scroll arrows) plus timed pulses. The
+    // held table is indexed by VK directly, so all 256 are overlaid; pulses
+    // are sparse and live in their own slot table.
+    for (int k = 1; k < 256; ++k) {
+      if (g_hold[k] != 0) {
+        out[k] = 0x80;
+        injected = true;
+      }
+    }
     for (int i = 0; i < 8; ++i) {
       if (PulseHeld(g_pulses[i].vk)) {
         out[g_pulses[i].vk & 0xFF] = 0x80;
@@ -526,6 +542,51 @@ void KeyPulse(int vk, int polls) {
     }
   }
   Log("key-state: no free pulse slot for vk=0x%02X - dropped", k);
+}
+
+void PostHeldKeyMessage(int k, bool down, bool repeat) {
+  const HWND w = CursorHookGameWindow();
+  if (!w) return;
+  const UINT scan = MapVirtualKeyA((UINT)k, MAPVK_VK_TO_VSC);
+  LPARAM lp = 1 | ((LPARAM)scan << 16);
+  if (down) {
+    if (repeat) lp |= (1L << 30);  // previous key state: repeat, like Windows
+  } else {
+    lp |= (1L << 30) | (1L << 31);  // previous state + transition bits
+  }
+  PostMessageA(w, down ? WM_KEYDOWN : WM_KEYUP, (WPARAM)k, lp);
+}
+
+void KeyHold(int vk, bool down) {
+  const int k = vk & 0xFF;
+  if (k <= 0) return;
+  if ((g_hold[k] != 0) == down) return;
+  InterlockedExchange(&g_hold[k], down ? 1 : 0);
+  g_holdLastPost[k] = GetTickCount();
+  PostHeldKeyMessage(k, down, false);
+  Log("key-state: hold vk=0x%02X %s", k, down ? "down" : "up");
+}
+
+void KeyHoldRepeat() {
+  const DWORD now = GetTickCount();
+  for (int k = 1; k < 256; ++k) {
+    if (g_hold[k] == 0) continue;
+    if (now - g_holdLastPost[k] < 60) continue;  // ~16 Hz auto-repeat
+    g_holdLastPost[k] = now;
+    PostHeldKeyMessage(k, true, true);
+  }
+}
+
+void ReleaseAllHeldKeys(const char* why) {
+  bool any = false;
+  for (int k = 1; k < 256; ++k) {
+    if (g_hold[k] == 0) continue;
+    InterlockedExchange(&g_hold[k], 0);
+    PostHeldKeyMessage(k, false, false);
+    any = true;
+    Log("key-state: releasing held vk=0x%02X (%s)", k, why ? why : "release");
+  }
+  if (any) Log("key-state: all held keys released (%s)", why ? why : "release");
 }
 
 void KeyTap(int vk) {

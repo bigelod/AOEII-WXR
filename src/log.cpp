@@ -127,6 +127,13 @@ void LogShutdown() {
   LeaveCriticalSection(&g_lock);
 }
 
+void LogCrash(const char* text) {
+  if (g_file == INVALID_HANDLE_VALUE || !text) return;
+  DWORD written = 0;
+  WriteFile(g_file, text, (DWORD)strlen(text), &written, NULL);
+  FlushFileBuffers(g_file);
+}
+
 void Log(const char* fmt, ...) {
   if (!g_ready) return;
   va_list ap;

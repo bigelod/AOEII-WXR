@@ -190,6 +190,7 @@ const char* XrHandshakeDir() { return g_dir; }
 
 bool XrInit() {
   if (g_recv != INVALID_SOCKET) return true;
+  Log("xr: init start (tid=%lu)", GetCurrentThreadId());
 
   // Z:\tmp\xr on a headset; otherwise <drive of our module>:\xrtemp. Derived,
   // never hardcoded - a desktop box may have no D: at all.
@@ -213,8 +214,16 @@ bool XrInit() {
     Log("xr: WSAStartup failed err=%d - no poses", WSAGetLastError());
     return false;
   }
+  Log("xr: WSAStartup ok (tid=%lu ws2_32=%p wsock32=%p)", GetCurrentThreadId(),
+      (void*)GetModuleHandleA("ws2_32.dll"),
+      (void*)GetModuleHandleA("WSOCK32.dll"));
 
+  // Fine-grained markers: the 2026-12-29 device crash was an access violation
+  // in this thread between "WSAStartup ok" and "bind ok" (tid pinned by the
+  // crash filter), so bracket every call in that stretch.
+  Log("xr: socket() ->");
   g_recv = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  Log("xr: socket() returned %ld", (long)g_recv);
   if (g_recv == INVALID_SOCKET) {
     Log("xr: socket() failed err=%d", WSAGetLastError());
     return false;
@@ -226,13 +235,24 @@ bool XrInit() {
   addr.sin_port = htons(kPosePort);
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-  if (bind(g_recv, (sockaddr*)&addr, sizeof(addr)) != 0) {
+  Log("xr: bind modules mswsock=%p wshtcpip=%p ntdll=%p kernel32=%p",
+      (void*)GetModuleHandleA("mswsock.dll"),
+      (void*)GetModuleHandleA("wshtcpip.dll"),
+      (void*)GetModuleHandleA("ntdll.dll"),
+      (void*)GetModuleHandleA("kernel32.dll"));
+  Log("xr: bind() -> fd=%ld port=%u len=%u", (long)g_recv,
+      (unsigned)ntohs(addr.sin_port), (unsigned)sizeof(addr));
+  const int br = bind(g_recv, (sockaddr*)&addr, sizeof(addr));
+  Log("xr: bind() returned %d", br);
+  if (br != 0) {
+    const int berr = WSAGetLastError();
     Log("xr: bind %u failed err=%d - another client may hold it",
-        (unsigned)kPosePort, WSAGetLastError());
+        (unsigned)kPosePort, berr);
     closesocket(g_recv);
     g_recv = INVALID_SOCKET;
     return false;
   }
+  Log("xr: bind ok on %u", (unsigned)kPosePort);
 
   // We want VR, and we speak 0.5. Write after the runtime is up; it wipes this
   // directory at startup, and our DLL loads with the game, which is later.
@@ -260,6 +280,7 @@ bool XrInit() {
     }
   }
 
+  Log("xr: handshake files written");
   InterlockedExchange(&g_run, 1);
   HANDLE t = CreateThread(NULL, 0, RecvThread, NULL, 0, NULL);
   if (t) CloseHandle(t);
@@ -279,6 +300,19 @@ bool XrInit() {
 }
 
 DWORD WINAPI XrInitThread(LPVOID) {
+  // 2026-12-29 device logs: age2_x1 crashed inside bind() when the XR client
+  // started at the first Present (~3.0 s), while the same call succeeds in
+  // empires2 and age2_x1's own later Winsock use (skip thread, ~8 s) works.
+  // Give age2_x1 three more seconds past its first Present before touching
+  // Winsock on this thread, in case the game is still initialising its own
+  // network stack at that moment. Logged so the next crash log shows the time.
+  char lower[MAX_PATH];
+  strncpy_s(lower, sizeof(lower), ModuleDir(), _TRUNCATE);
+  CharLowerA(lower);
+  if (strstr(lower, "age2_x1") != NULL) {
+    Log("xr: age2_x1 init delayed 3000 ms (bind crash workaround test)");
+    Sleep(3000);
+  }
   XrInit();
   return 0;
 }

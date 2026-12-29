@@ -674,23 +674,28 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
 
     // ------------------------------------------------------------- roll sign
     //
-    // aoe2wxr_roll.txt: "1" (default) uses the head's own up vector, "-1"
-    // mirrors the roll about the view axis.
+    // aoe2wxr_roll.txt whose first byte is '-' selects -1 (mirror the roll
+    // about the view axis); absent or anything else is the default +1, which
+    // takes the head's own up vector straight from the pose.
     //
-    // The runtime does NOT roll the presented image - which is why the Halo and
-    // XOPS ports compute SpriteRoll = -rollSign * HeadRoll() and rotate their
-    // game sprite by it. We get the same effect through the camera basis, so
-    // the only question is the direction, and that can differ per device. This
-    // makes it a file flip rather than a rebuild.
+    // MODE_VR displays the frame verbatim to the headset, so the camera is the
+    // VR camera: with the head's own up vector the table stays level in the
+    // world when the head rolls. The -1 mirror reflects `up` across the
+    // world-up plane and instead makes the table roll WITH the head (owner
+    // report 2026-12-29 - disorienting). It stays reachable only as a fallback
+    // / A-B via the marker file.
     //
     // Mirroring is exact: the roll is the rotation of `up` about `fwd` away
     // from the world-up plane (u0, fwd), so negating it is the reflection of
     // `up` across that plane. `right` is derived from `up x fwd` below, so only
     // `up` needs touching.
-    // DEFAULT -1: the XOPS and Interstellar Marines value, verified on
-    // hardware by the owner. MODE_VR displays the frame verbatim, so the image
-    // has to carry the counter-roll itself. aoe2wxr_roll.txt with "1" reverts.
-    static int rollSign = -1;
+    //
+    // History: the default used to be -1 ("XOPS value"). The 2026-12-18 run
+    // called correct was actually running +1 from a stale aoe2wxr_roll.txt=1
+    // marker while the old log text misreported it as absent; the first run
+    // with -1 genuinely active (2026-12-29, no marker) rolled the table with
+    // the head. +1 is the default.
+    static int rollSign = 1;
     static bool rollSignRead = false;
     if (!rollSignRead) {
       rollSignRead = true;
@@ -707,9 +712,10 @@ bool CompositeDraw(IDirect3DDevice9* dev) {
         CloseHandle(h);
         rollSign = (b[0] == '-') ? -1 : 1;
       }
-      Log("camera: roll sign %+d (aoe2wxr_roll.txt %s; default -1 = XOPS)",
-          rollSign, !haveRollFile ? "absent"
-                                  : (rollSign > 0 ? "= 1 (flipped)" : "= -1"));
+      Log("camera: roll sign %+d (aoe2wxr_roll.txt %s; default +1 = head pose)",
+          rollSign, !haveRollFile
+                        ? "absent"
+                        : (rollSign > 0 ? "= 1 (default)" : "= -1 (mirrored)"));
     }
     if (rollSign < 0) {
       float u0[3] = {0.0f, 1.0f, 0.0f};  // world up, minus its fwd component

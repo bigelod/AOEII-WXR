@@ -1,6 +1,89 @@
 # Hand-over note — for the next DeepSeek V4.1 Flash session
 
-**Prepared:** 2026-12-28 by the previous DeepSeek V4.1 Flash session.
+**2026-12-29 device 12:34-12:36 + staged `6D18642D…`:** resume worked;
+Conquerors **MOD ON + noxr PASSES** (table up, match reached) — the blocker is
+solely the XR client's `bind()`, where MOD ON / nohooks crash (log shows
+`socket() returned 280`, `bind() -> fd=280 port=7872 len=16`, no `bind()
+returned`; 0xc0000005). New d3d9 `6D18642D…` adds module-base logs, splits the
+post-bind log, and delays `age2_x1` XR init 3 s as a workaround test; PC matrix
+0 failed. Open: click/scroll regression report (need manual-play log), new
+owner table-grip request (one grip off-table translate+yaw, two-grip scale).
+
+**2026-12-29 resume + open click report:** selftest resume across container
+relaunches implemented (`selftest_resume.txt`, staged selftest `A943CCCB…`,
+README `53804120…`; d3d9 `DDDAE9B0…`). **Open owner report:** trigger click
+moving the map instead of selecting; need the match log before changing input
+code.
+
+**2026-12-29 device run 10:28 + staged `DDDAE9B0…`:** AoK PASS + roll +1
+confirmed good by owner. Conquerors MOD ON crash pinned by crash filter to
+the **XR init thread** (`tid=492`, code 0xc0000005) between `xr: WSAStartup
+ok` and `xr: bind ok` (socket/sockaddr/bind). Later ladder rows (incl.
+passive) stalled in DXVK `CreateDevice` — post-crash session poisoning, which
+contradicted the owner's working "Launch un-modded"; selftest now skips the
+ladder after a hard crash with an honest DIAGNOSIS. New staged d3d9
+`DDDAE9B0963FFA81E55D91B208061739053836DCA22A8ABB07B7016ADEC9DF0D`, selftest
+`F7DA935A…`; next device run's new XR logs (`socket() ->` / `returned`,
+`bind() ->` / `returned`, ws2_32/wsock32 bases) name the exact faulting call.
+
+**2026-12-29 owner answers — staged build `1B037AB3…`:** d3d9
+`1B037AB32A05FC4A61B0E59030638F1782D58757138250D7EE0EB79E169E2AE1` (233,984 B)
++ README `03EC2ED0…` (12,726 B) + selftest `41957AAA…` + launcher `9E9A2FFF…`.
+Modifier double-click is now **opt-in** (`aoe2wxr_dblclick.txt`, absent =
+plain trigger click) per owner answer; owner confirmed on device roll +1
+good (AoK normal), both sticks scroll with correct direction and 0.20
+deadzone, double-click works with 150 ms gap. PC matrix 0 failed of 5 —
+pointer x1/aok 94/94, menu 11/11, transform 95/95. Other answers in
+DECISIONS.md (radial-sector menu opener, grip deselect release-no-move,
+shipped+in-game Save, EULA only, no 2D flash, base Quest after Conquerors,
+root CLAUDE.md amended, FutureGames after M6). Conquerors device results from
+the 1EEA0B4C run still pending.
+
+**2026-12-29 later — launcher self-test popup staged:** selftest
+`41957AAA524DE528F4B6E6537B80A94C4B63DC2795C3DDD99D17140FD7BC0A69`
+(155,136 B) writes `test_finished.txt` at exit; launcher
+`9E9A2FFAAF61A68802A234E0E0BDF1902A8E9BE3E4BAFBCA184DDA6CD445096A`
+(123,904 B) polls it, deletes it and shows a topmost popup with the result
+(plus a warning popup if the selftest process ends without the file). PC
+verified end-to-end. d3d9 stays `1EEA0B4C…`, README `96465CA2…`.
+
+**2026-12-29 overnight update — staged build is `1EEA0B4CCE8F3E68D29D98F513F5B6BF1AD7E16CCDD1AB17390BEB4B021AD850`**
+(233,984 B) + README `96465CA2…` (12,476 B). It adds
+**modifier double-click** (A + right trigger / X + left trigger -> second
+synthetic InputAPI click after `aoe2wxr_dblgap_ms.txt`, default 150 ms — tune
+on device) and a **pointer state snapshot fix** (no mid-frame `g_state` tear)
+on top of the overnight features below: thumbstick map scroll (build
+`EFE2ED77…`, PC matrix 0 failed, pointer 78/78, transform 79/79), crash filter
+/ exit codes (`085E1412…`, matrix green), roll default +1 + diagnostics
+(`FBE85971…`). Final matrix on `1EEA0B4C`: 0 failed of 5 — pointer x1/aok
+90/90, menu both 11/11, transform-x1 91/91; desktop selftest 2/2.
+Notes to confirm on device: stick +Y assumed UP (flip y sign in
+`UpdateStickScroll` if vertical scroll is reversed); double-click gap default
+150 ms; roll +1 keeps table level; the x1 diagnostics (crash filter, exit
+code, new logs, noxr/nopump rows).
+
+**2026-12-29 update (supersedes the 12-28 artefacts/blocker text
+below):** build `FBE85971EBB5B40A2D23148F38F8BEF39C1E388DCF489F1171B10881E39DBA4B`
+(229,376 B) staged in `Release\Deployables` and `E:\tmp\AOE2` (both slots),
+selftest `C7CB3AE1F9935E3591E12FD824AE27DF23DFE42DAF80DF2C3EE5115080D2D225`,
+launcher `CBA2EA1D94565D7CFC163E79C3F3A0CBECC72514C294F860ADEC56DD330DE3F8`,
+README `0340E91C76054EAA93F2185B61A652D20652D0E9FE7A6C467C58B4E88570C839`.
+Changes: **roll default flipped to +1** (owner report: with -1 active on
+9956F247 the table rolled WITH the head; the 12-19 "default -1 correct" was
+actually +1 via stale marker=1); launcher checkbox inverted to "mirror to
+-1"; instrumentation logs around CreateDevice real call/vtable patch,
+StartRuntimeOnce steps, first-Present continuation, XrInit steps, pump thread
+entry, module snapshot; selftest ladder now `nohooks → noxr → nopump →
+nohooks+noskip → passive` where noxr/nopump are single-variable NORMAL-mode
+rows. PC verified on FBE85971: desktop selftest 2/2 PASS, pc_test pointer-x1
+64/64, pointer+transform 65/65. Device logs 2026-12-29: AoK PASS but roll
+wrong with -1; Conquerors MOD ON now reaches `Present: first frame` then dies
+right after `runtime: start at first present (xr=1 pump=1)`; all nohooks/
+noskip/noxr/nopump/passive ladder rows stay alive 60 s with the log ending
+at `CreateDevice: 800x600 ...` before `device hooks:`. Device retest of
+FBE85971 is the next gate. See WORKLOG 2026-12-29.
+
+**Prepared (original note):** 2026-12-28 by the previous DeepSeek V4.1 Flash session.
 **Repo state at hand-over:** `main` at `0dd9713` ("Further testing"), working
 tree clean. That commit contains all work through 2026-12-19.
 **Rule:** this file is a fast-start summary; if it conflicts with code, build

@@ -20,14 +20,17 @@ Then read, in this order:
   **not UserPatch** — dropped deliberately, see `PROJECT_OVERVIEW.md` section
   2a. The executable is `age2_x1/age2_x1.exe`, not `empires2.exe`.
 - **32-bit, Win32, Release, in-process.** No 64-bit, no second executable.
-- **cnc-ddraw is a declared prerequisite**, pinned to a known-good version
-  **that has a Direct3D 9 renderer at all** — the `1.1.4.x` lineage does not,
-  and configuring `renderer=direct3d9` against it fails silently —
-  with its **`direct3d9`** renderer (not `gdi`). It owns DirectDraw; we ship
-  as `d3d9.dll` and hook `Present`. See `PROJECT_OVERVIEW.md` section 4.
-  Its `nonexclusive=true` is part of the prerequisite too: it gives
-  **borderless fullscreen** with a windowed device, so no display-mode switch
-  happens. No other wrapper layers — no dgVoodoo, no ReShade.
+- **Desktop renderer stack (the pinned, reproducible test stack): cnc-ddraw
+  7.1.0.0**, with its **`direct3d9`** renderer (not `gdi`; the `1.1.4.x`
+  lineage has no Direct3D 9 renderer and configuring it fails silently) and
+  `nonexclusive=true`, which gives **borderless fullscreen** with a windowed
+  device. It owns DirectDraw; we ship as `d3d9.dll` and hook `Present`. See
+  `PROJECT_OVERVIEW.md` section 4. **Measured device stack (T2, 2026-11-30):**
+  the container runs **Dd7to9 / DxWrapper 1.7** in exclusive fullscreen at
+  **1280×1024** (the game's stock maximum), still in front of our `d3d9.dll`;
+  cnc-ddraw is not in the device path. The log lines (`ddraw:`,
+  `CreateDevice: … windowed=`) are the truth for whatever stack actually
+  loaded. No other wrapper layers — no dgVoodoo, no ReShade.
 - **DXVK is pinned to 1.10.3**, shipped as `d3d9_real.dll` **[owner]**. We do
   not use whatever D3D9 the container happens to provide: one pinned file
   serves desktop and device alike, so a difference between them is never the

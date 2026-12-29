@@ -1,5 +1,13 @@
 # Next steps — 2026-12-17 (relay-first work order)
 
+> **2026-12-29:** staged build is `FBE85971…` (roll default +1, launcher
+> mirror checkbox, x1 start-failure instrumentation, selftest ladder
+> `nohooks → noxr → nopump → nohooks+noskip → passive`); selftest `C7CB3AE1…`,
+> launcher `CBA2EA1D…`, README `0340E91C…`. PC verified: desktop selftest 2/2,
+> pc_test pointer-x1 64/64, pointer+transform 65/65. Next device run: AoK roll
+> stays level; Conquerors MOD ON/new rows give the diagnosis from the new log
+> lines (see WORKLOG 2026-12-29). Old status text below predates this.
+
 Owner direction (2026-12-07, reaffirmed 2026-12-17): **the PC relay is the
 proper test loop now** — develop and verify on the PC via `VD2XrAPI05`, with
 headset runs as the acceptance gate and for what only the device can answer.

@@ -17,6 +17,11 @@ void LogShutdown();
 
 void Log(const char* fmt, ...);
 
+// Crash-path only: write a finished line straight to the log file without
+// taking the critical section (a crash could have interrupted a thread that
+// already holds it). Used by the unhandled-exception filter in d3d9_proxy.cpp.
+void LogCrash(const char* text);
+
 // Chatty diagnostics. Off unless the verbose flag file is present.
 void LogV(const char* fmt, ...);
 bool Verbose();

@@ -1,4 +1,93 @@
-# State of play – 2026-12-19
+# State of play – 2026-12-29 update (detail below is the 2026-12-19 refresh)
+
+**2026-12-29 (see WORKLOG for detail):**
+- **Roll default flipped to +1** in `src/render/composite.cpp` (marker first
+  byte '-' = -1 mirror). Owner report on the 9956F247 device run: with -1
+  active the table rolled *with* the head. The 2026-12-19 "default -1
+  correct" call was made while +1 was actually running from a stale
+  `aoe2wxr_roll.txt=1` marker. Launcher checkbox now `Table roll: mirror to -1
+  (unchecked = default +1)`; README updated.
+- **Conquerors still fails, but one layer further:** deferred start fixed the
+  death inside real `Direct3DCreate9`; MOD ON now reaches CreateDevice, device
+  hooks and `Present: first frame`, then dies (~3 s) right after
+  `runtime: start at first present (xr=1 pump=1)` with no `xr:` line.
+- **Ladder stall:** nohooks / noskip / noxr / nopump / passive all stay alive
+  60 s with the log ending at `CreateDevice: 800x600 ...` (before `device
+  hooks:`); normal MOD ON does get past CreateDevice. The old ladder nested
+  noxr/nopump under nohooks, so they never reached first Present.
+- **2026-12-29 device logs 12:34-12:36 (DDDAE9B0):** resume worked across
+  relaunches; **The Conquerors boots with MOD ON + noxr (PASS, table up,
+  match reached)**; MOD ON and nohooks both crash **inside `bind()`**
+  (`socket() returned 280`, `bind() -> fd=280 port=7872 len=16`, no
+  `bind() returned`; 0xc0000005 tid = XR init, addr ...F9A8). Next staged
+  build `6D18642D…` (234,496 B) logs `mswsock/wshtcpip/ntdll` bases and splits
+  the post-bind log, and delays `age2_x1`'s XR init 3 s as a workaround test;
+  PC matrix 0 failed of 5 (94/94 pointer, 11/11 menu, 95/95 transform).
+  Open: click regression report (laser pointer/scroll) awaiting manual-play
+  log; new owner request: one-grip off-table table grab + yaw and two-grip
+  scale.
+- **2026-12-29 (resume after crash):** selftest now writes
+  `selftest_resume.txt` when a hard crash stops the run; after a container
+  relaunch, Run Tests resumes at the next row (one row per boot) and carries
+  the cumulative counts; deletes it when complete. Staged selftest
+  `A943CCCB…` (158,720 B), README `53804120…` (13,619 B); d3d9 `DDDAE9B0…`.
+  Tested on PC by seeded resume state (skipped AoK, ran x1 noxr, diagnosis,
+  file removed). **Open owner report:** trigger click moving the map instead
+  of selecting (possible click/drag regression) — awaiting match log.
+- **2026-12-29 device run 10:28 (build 1EEA0B4C):** AoK PASS, roll +1 good.
+  **Conquerors MOD ON crash pinned:** `[crash] unhandled code=0xc0000005
+  tid=492` (tid = XR init thread) between `xr: WSAStartup ok` and `xr: bind
+  ok` — socket()/sockaddr/htons/htonl/bind. Ladder rows then all stalled in
+  DXVK `CreateDevice` (post-crash session poisoning); passive failing in the
+  selftest contradicts Launch un-modded working — the popup's "problem below
+  the mod" was wrong. New staged diagnostics: finer XrInit call logs +
+  `ws2_32`/`wsock32` bases; selftest now skips the ladder on a hard crash and
+  says the session may be poisoned / relaunch the container. Staged d3d9
+  `DDDAE9B0…`, selftest `F7DA935A…`.
+- **2026-12-29 (owner answers + opt-in double-click):** owner device test of
+  1EEA0B4C confirms **roll +1 good on AoE2 normal**, **both sticks scroll,
+  direction correct, 0.20 deadzone good**, and **modifier double-click works
+  with 150 ms gap but must not be a launch default** — now opt-in via
+  `aoe2wxr_dblclick.txt`. Newest staged d3d9 `1B037AB3…` (233,984 B), README
+  `03EC2ED0…` (12,726 B), selftest `41957AAA…`, launcher `9E9A2FFF…`; PC
+  matrix 0 failed of 5 — pointer x1/aok 94/94, menu 11/11, transform 95/95.
+  Other answers: menu opener = radial sector; grip deselect = release without
+  movement; table default = shipped + in-game Save; EULA-only modal dismiss;
+  no 2D flash seen; base Quest test after Conquerors boots; root CLAUDE.md
+  amended (desktop pin vs measured device stack); FutureGames boundary after
+  Milestone 6.
+- **2026-12-29 later:** launcher Run Tests now pops a message box when the
+  self-test finishes (selftest writes `test_finished.txt` at exit; launcher
+  polls, reads, deletes and shows it; process-exit fallback warning).
+  Staged selftest `41957AAA…` (155,136 B), launcher `9E9A2FFA…` (123,904 B);
+  d3d9 unchanged `1EEA0B4C…` (233,984 B). PC verified end to end (popup text
+  read and dismissed by script).
+- **Latest staged build `1EEA0B4C…`** (233,984 B) + selftest `E07A1E66…` +
+  README `96465CA2…`: adds **modifier double-click** (A + right trigger, X +
+  left trigger -> second synthetic InputAPI click after
+  `aoe2wxr_dblgap_ms.txt`, default 150 ms) and a **PointerUpdate state
+  snapshot fix** (no mid-frame g_state tear; a right-trigger press could use
+  the stale left hand) on top of everything below. PC matrix 0 failed of 5:
+  pointer-x1 90/90, pointer-aok 90/90, menu both 11/11, transform-x1 91/91.
+  Previous same-night builds: `EFE2ED77…` (232,448 B) added **thumbstick map
+  scroll** (either stick -> held arrow keys via state hooks + posted key
+  messages with auto-repeat; deadzone 0.20, `aoe2wxr_deadzone.txt`; diagonals
+  two keys; larger stick wins; PC matrix 0 failed, pointer 78/78,
+  transform 79/79); `085E1412…` (229,888 B) + selftest
+  `E07A1E66…` (crash filter, exit codes; PC matrix 0 failed), then
+  `FBE85971…` (229,376 B): roll default +1, launcher
+  `CBA2EA1D…`, selftest `C7CB3AE1…` (noxr/nopump single-variable rows, order
+  nohooks → noxr → nopump → noskip → passive), README `0340E91C…`, plus
+  instrumentation logs around CreateDevice real call/vtable patch, runtime
+  start, XR init steps, pump thread entry, first-present continuation and
+  module snapshot. Staged to `Release\Deployables` and `E:\tmp\AOE2`.
+- **PC verified on `FBE85971…`:** desktop selftest 2/2 PASS; pc_test
+  pointer-x1 64/64; pointer-x1 + transform 65/65.
+- **Owed on device:** AoK roll stays level with +1; Conquerors diagnosis from
+  the new log lines + noxr/nopump rows; why nohooks/passive stall at
+  CreateDevice.
+
+---
 
 Refreshed by OpenCode DeepSeek V4.1 Flash after reading `Docs/OpenCode/TinselAlpha/`
 (work of 2026-12-07/08), all of `Docs/general_wxr/`, and re-checking the tree.

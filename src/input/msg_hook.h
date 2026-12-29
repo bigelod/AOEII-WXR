@@ -35,6 +35,18 @@ bool MsgHookInstall();
 // edge-detecting consumer needs to see.
 void KeyPulse(int vk, int polls);
 
+// Held key state, no expiry - the thumbstick-to-arrow-keys scroll (owner spec:
+// either stick scrolls the map as held arrow keys; stuck-key discipline is the
+// caller's job - call with down=false, or ReleaseAllHeldKeys, on deadzone,
+// menu, pose loss and shutdown). The three hooked state APIs report it
+// alongside pulses. Like a real keyboard, a held key also posts WM_KEYDOWN
+// (with auto-repeat from KeyHoldRepeat, called per frame) and WM_KEYUP on
+// release to the game window: x1 reads the key-state array, while the base
+// game reads arrow keys from its message queue - both must work.
+void KeyHold(int vk, bool down);
+void KeyHoldRepeat();
+void ReleaseAllHeldKeys(const char* why);
+
 // Post a real key message (WM_KEYDOWN + WM_KEYUP) to the game window.
 //
 // This is the same mechanism that dismisses the startup movies, which is the
