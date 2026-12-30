@@ -416,6 +416,21 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Expect-Log 'pointer: RIGHT click released at press pixel' 'trigger GO click release' 3000 | Out-Null
   Start-Sleep -Milliseconds 300
 
+  # 2b. Over a HUD panel (bottom command/minimap bar) the trigger is always a
+  #     LEFT click even while units are selected (UI buttons, not GO).
+  $p7x = [int]($fw * 0.50); $p7y = [int]($fh * 0.90)
+  Ensure-AimHit $p7x $p7y $fw $fh 'trigger UI panel' | Out-Null
+  $script:synth.ClearCaptures()
+  $script:synth.SetButton(18, $true)
+  $uidown = Expect-Log 'pointer: LEFT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI.*trigger UI left' 'trigger on bottom HUD sends left click' 3000
+  Add-Result 'trigger over bottom HUD panel is a left UI click' ([bool]$uidown) ("down=" + $(if ($uidown) { $uidown.Value } else { 'none' }))
+  Start-Sleep -Milliseconds 80
+  $inMsgs = $script:synth.GetInputMessages()
+  Add-Result 'trigger UI left wire message' ([bool]($inMsgs | Where-Object { $_ -eq 'M,true,false,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
+  $script:synth.SetButton(18, $false)
+  Expect-Log 'pointer: LEFT click released at press pixel' 'trigger UI left click release' 3000 | Out-Null
+  Start-Sleep -Milliseconds 300
+
   # Grip with a unit selected: deselect via ESC, no mouse-button message.
   $script:synth.ClearCaptures()
   $script:synth.SetButton(12, $true)

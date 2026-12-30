@@ -75,6 +75,7 @@ struct PointerStatus {
   float u = 0.0f, v = 0.0f;
   float world[3] = {0.0f, 0.0f, 0.0f};
   bool borderVisible = false;
+  bool uiPanel = false;
   bool grabActive = false;
   bool grabTwoHand = false;
   int grabHand = -1;

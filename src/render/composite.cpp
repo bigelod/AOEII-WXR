@@ -581,6 +581,9 @@ void DrawHandAndLaser(IDirect3DDevice9* dev, const XrPose& hp,
   }
 
   // Stylised gauntlet/controller: wrist cuff, palm body, pointer nub, thumb.
+  // Size stays at the original model scale: the oversized PCVR look was the
+  // relay's old 800x600 WGC frame pool clipping the 1280x1024 match frame
+  // (~1.6-1.7x zoom), fixed in VD2XrAPI05 capture.cpp.
   const float cuffC[3] = {0.0f, 0.0f, -0.072f};
   const float cuffH[3] = {0.034f, 0.022f, 0.022f};
   DrawHandBox(dev, origin, basis, eye, cuffC, cuffH, accent, accentDark, accent);
@@ -697,7 +700,8 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               "  \"pointer\": {\"hit_valid\": %s, \"surface\": \"%s\", "
               "\"hand\": %d, \"pixel\": [%d, %d], \"uv\": [%.3f, %.3f], "
               "\"world\": [%.3f, %.3f, %.3f], \"border_visible\": %s, "
-              "\"grab_active\": %s, \"grab_two_hand\": %s, \"grab_hand\": %d, "
+              "\"ui_panel\": %s, \"grab_active\": %s, \"grab_two_hand\": %s, "
+              "\"grab_hand\": %d, "
               "\"last_action\": \"%s\", \"stick_scroll\": \"%s\", "
               "\"inputapi_failures\": %u},\n"
               "  \"keys\": {\"held\": [",
@@ -710,6 +714,7 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               ps.hitValid ? "true" : "false", surface, ps.hand, ps.px, ps.py,
               ps.u, ps.v, ps.world[0], ps.world[1], ps.world[2],
               ps.borderVisible ? "true" : "false",
+              ps.uiPanel ? "true" : "false",
               ps.grabActive ? "true" : "false",
               ps.grabTwoHand ? "true" : "false", ps.grabHand, ps.lastAction,
               ps.stickScroll, ps.inputApiFailures);

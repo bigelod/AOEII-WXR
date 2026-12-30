@@ -2299,3 +2299,10 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
   modulo; added known-answer checks in -selftest (Adler("Wikipedia") =
   0x11E60398, CRC32("123456789") = 0xCBF43926). Rebuilt exe 53C27283...;
   selftest + 	est_analysis_mode.ps1 PASS.
+
+### 2026-12-30 14:00 - PCVR feedback root cause: WGC frame pool clipped 1280x1024 to 800x600; UI trigger left click
+- Owner PCVR report: gauntlets big, head roll wonky, head pitch drastically rotating table; works correctly on WinlatorXR device. Root cause: relay's WGC window capture attached when the game window was 800x600 at startup; game then resets to match 1280x1024, WGC clips content to the fixed 800x600 frame pool (does not scale). Relay displayed only the top-left 800x600 (=64% x 59%) of the 1280x1024 3D render stretched across the 102.68x90 quad -> ~1.6-1.7x zoom, amplifying every head pitch/roll/translation and making gauntlets look oversized. Device uses full frame and is correct.
+- Fix in VD2XrAPI05 src/capture.cpp PollCapture: read rame.ContentSize(); when it differs from pool size, close frame, ramePool.Recreate(wgcDevice, B8G8R8A8UNorm, 2, contentSize), update poolWidth/poolHeight, drop that frame. Also window shrink handled. New relay exe 8AC39DB3... installed in Release (not run).
+- Reverted the temporary 0.62 gauntlet scale in composite.cpp (it would double-shrink once the capture zoom is gone; original model size should now look right). Added comment explaining.
+- Owner request: trigger over a 2D UI panel must always be a left click even with units selected. Added PointerUiPanelAt(px,py): top 2.6% (resource bar), bottom 17% (command/minimap panel, y>=0.83), or anywhere while game menu/modal (AeInGame()==0 || AeGameIdle()!=0). In-game trigger maps UI hits to left/allowDrag=false with log (trigger UI left) and last_action UI_LEFT; status JSON has pointer.ui_panel. Focused test added to pc_test pointer (not run per owner: install only).
+- Built mod DLL 6436958B... (265,216 B), installed into both PC copy d3d9.dll slots; relay selftest PASS; committed; PCVR test deferred by owner.

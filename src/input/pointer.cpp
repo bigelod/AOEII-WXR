@@ -687,6 +687,22 @@ int GameSelectionCount(const char** source = nullptr) {
   return count <= 60u ? (int)count : 0;
 }
 
+// AoE2's 2D HUD panels: the resource bar across the top (~25 px at 1024 high),
+// the command/minimap panel across the bottom (starts ~850 px at 1024), and
+// when the in-game menu/modal is open its panel in the middle. A trigger over
+// a HUD panel must always be a LEFT click (UI button), even when units are
+// selected and the game map would otherwise use the trigger as GO/right-click.
+bool PointerUiPanelAt(int px, int py) {
+  if (!g_w || !g_h || px < 0 || py < 0) return false;
+  const float fy = (float)py / (float)g_h;
+  if (fy <= 0.026f) return true;  // top resource bar (25 px at 1024)
+  if (fy >= 0.830f) return true;  // bottom command/minimap panel (850 px at 1024)
+  // The centred in-game menu/modal only exists while the match is paused or
+  // not presenting; in live play the middle of the screen is the map (GO).
+  if (AeInGame() == 0 || AeGameIdle() != 0) return true;
+  return false;
+}
+
 const char* PressLabel(const PressState& b) {
   if (b.deselect) return "GRIP";
   return b.mouse == 1 ? "RIGHT" : "LEFT";
@@ -722,18 +738,29 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     b.deselect = false;
     b.allowDrag = false;
     int sel = 0;
+    bool uiLeft = false;
     if (b.posted) {
       // Menus keep their existing mouse channel: trigger left, grip right.
       b.mouse = which;
       b.allowDrag = true;
     } else if (which == 0) {
       // In-game TRIGGER: select (left) until a unit is selected, then GO
-      // (right-click). Only the left SELECT click can drag-select; a GO click
-      // never becomes a right-button drag (which AoE2 uses to pan the map).
+      // (right-click), EXCEPT over a 2D HUD panel (top/bottom bar, or a
+      // middle menu) where the trigger is always a left click for UI buttons.
+      // Only the left SELECT click can drag-select; GO never right-drags.
       // sel < 0 means this exe's state is not mapped yet -> old first pass.
       sel = GameSelectionCount();
-      b.mouse = (sel > 0) ? 1 : 0;
-      b.allowDrag = (b.mouse == 0);
+      int probePx = 0, probePy = 0;
+      const bool overUi =
+          PressPixel(probePx, probePy) && PointerUiPanelAt(probePx, probePy);
+      if (overUi) {
+        b.mouse = 0;
+        b.allowDrag = false;
+        uiLeft = true;
+      } else {
+        b.mouse = (sel > 0) ? 1 : 0;
+        b.allowDrag = (b.mouse == 0);
+      }
     } else {
       // In-game GRIP: always deselect. No mouse button is sent; ESC is
       // posted on release only if something is actually selected (so an
@@ -750,7 +777,7 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     }
     if (b.deselect) SetLastAction("DESELECT_ARMED");
     else if (b.posted) SetLastAction(b.mouse == 1 ? "MENU_RIGHT" : "MENU_LEFT");
-    else if (which == 0) SetLastAction(b.mouse == 1 ? "GO" : "SELECT");
+    else if (which == 0) SetLastAction(b.mouse == 1 ? "GO" : (uiLeft ? "UI_LEFT" : "SELECT"));
     else SetLastAction("RIGHT");
     int px = 0, py = 0;
     if (!b.deselect) {
@@ -808,7 +835,8 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
           dbl ? " (double-click window)" : "",
           b.modifier ? " (double-click modifier)" : "",
           (!b.posted && which == 0)
-              ? (b.mouse == 1 ? " (trigger GO)" : " (trigger SELECT)")
+              ? (b.mouse == 1 ? " (trigger GO)"
+                              : (uiLeft ? " (trigger UI left)" : " (trigger SELECT)"))
               : "");
     }
     return;
@@ -1281,6 +1309,7 @@ void PointerGetStatus(PointerStatus* out) {
   out->world[1] = g_hit.world[1];
   out->world[2] = g_hit.world[2];
   out->borderVisible = PointerBorderVisible();
+  out->uiPanel = g_hit.valid && PointerUiPanelAt(g_hit.px, g_hit.py);
   out->grabActive = g_grab.active;
   out->grabTwoHand = g_grab.twoHand;
   out->grabHand = g_grab.hand;
