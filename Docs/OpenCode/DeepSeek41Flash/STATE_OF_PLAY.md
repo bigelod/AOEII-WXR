@@ -10,9 +10,23 @@
   atomic `manifest.json`, once-a-second `status.json`, `events.jsonl`, capture
   stall evidence, stale folder cleanup. Fixed PNG Adler-32 checksum bug.
   Build `53C27283...`, selftest + `test_analysis_mode.ps1` PASS.
-- **Not yet live-PCVR-verified:** analysis frame capture/PNG/manifest metadata
-  in a real presented session and owner visual checks of hands/border/
-  selection/grip controls; device staging still older `6D18642D...`.
+- **2026-12-30 PCVR test + fix:** owner confirmed 3D table/selection/border
+  work, but gauntlets looked oversized and head roll/pitch were wrong on PC
+  relay while device was fine. Root cause: relay WGC window capture attached
+  at 800x600 menu size; game then reset to 1280x1024 match, WGC clipped to the
+  old 800x600 frame pool, so the relay displayed the top-left 64%x59% crop
+  stretched over the 102.7x90 quad (~1.6-1.7x zoom). Fixed `capture.cpp` to
+  recreate the WGC frame pool on `frame.ContentSize()` change (relay
+  `8AC39DB3...`). Reverted temporary 0.62 hand scale (original size now).
+- Also added UI-panel trigger rule: over top resource bar, bottom
+  command/minimap panel, or middle menu/modal, trigger always sends left click
+  even with units selected (`UI_LEFT` in log/status). Mod build `6436958B...`
+  installed in PC copy (not re-tested per owner); pointer pc_test now has the
+  HUD left-click check.
+- **Not yet live-PCVR-verified:** the WGC resize/pitch-roll fix and UI trigger
+  rule; analysis frame capture/PNG/manifest metadata in live session; owner
+  visual checks of hands/border/selection/grip controls; device staging still
+  older `6D18642D...`.
 - Existing docs/notes remain historical below.
 
 **Earlier 2026-12-29 items (see WORKLOG for detail):**
