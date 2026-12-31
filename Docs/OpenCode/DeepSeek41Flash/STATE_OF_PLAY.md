@@ -15,7 +15,7 @@
   sends a **LEFT click** (`PLACE`, log `(trigger PLACE left)`, no drag-select)
   instead of GO/right-click; HUD and GRIP rules unchanged. `aoe2wxr_placement.txt`
   is a pc_test-only override; status JSON now includes `placement`.
-- Final PC DLL `779DB24E...` (266,240 B) deployed to both PC copy folders;
+- Final PC DLL `C89B6368...` (266,240 B) deployed to both PC copy folders;
   `pc_test pointer -Title x1` **114/114 PASS** including placement trigger
   tests. **Not yet PCVR/device-verified by owner**; device staging remains
   older. Committed after this update.
