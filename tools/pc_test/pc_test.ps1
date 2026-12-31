@@ -742,10 +742,10 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   # End-of-game summary flag: the marker override (same code path as the real
   # age2_x1 game-over/summary flag) must drop TABLE to FLAT and restore TABLE.
   Set-Content -LiteralPath $markerSummary -Value '1' -Encoding ASCII
-  $sumFlat = Expect-Log 'mode: FLAT \(1280x1024, end-game summary\) - MODE_VR=0' 'summary flag drops TABLE to FLAT' 3000
+  $sumFlat = Expect-Log 'mode: FLAT \(\d+x\d+, end-game summary\) - MODE_VR=0' 'summary flag drops TABLE to FLAT' 3000
   Add-Result 'end-game summary forces FLAT' ([bool]$sumFlat) ("line=" + $(if ($sumFlat) { $sumFlat.Value.Trim() } else { 'none' }))
   Set-Content -LiteralPath $markerSummary -Value '0' -Encoding ASCII
-  $sumBack = Expect-Log 'mode: TABLE \(1280x1024' 'summary cleared returns to TABLE' 4000
+  $sumBack = Expect-Log 'mode: TABLE \(\d+x\d+' 'summary cleared returns to TABLE' 4000
   Add-Result 'clearing end-game summary returns TABLE' ([bool]$sumBack) ("line=" + $(if ($sumBack) { $sumBack.Value.Trim() } else { 'none' }))
   Start-Sleep -Milliseconds 300
 

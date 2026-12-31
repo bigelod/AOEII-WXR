@@ -20,6 +20,7 @@
 #include <d3d9.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "log.h"
@@ -574,6 +575,12 @@ bool g_summaryMode = false;
 //     the score summary (verified 2026-12-31 with frame dumps in two processes:
 //     cheat "i r winner" -> Game over; Menu -> Quit Current Game -> Yes ->
 //     Achievements/Score screen).
+//   empires2.exe 2.0a (Age of Kings): the UI/screen object at module base +
+//     0x2633D4 (absolute 0x6633D4) holds the screen state at UI + 0x1DC:
+//     4 = active match (also placement), 5 = Game over overlay, 0 = menu /
+//     Achievements score screen. Verified 2026-12-31 with frame dumps:
+//     active 4 -> cheat "i r winner" -> 5 -> auto score screen 0 -> Play Again
+//     back to 4. (0x6633E0 is only a 1-second pulse timer, not the state.)
 // A test/debug marker `aoe2wxr_summary.txt` with an integer overrides this
 // (0 = off, >0 = summary) so pc_test can exercise the flat transition without
 // ending a real match. Checked at most every 250 ms; the real flag is a single
@@ -606,17 +613,37 @@ bool SummaryFlagActive() {
   }
   if (markerVal > 0) return true;
 
-  // Other executables (empires2.exe) have not been probed; do not read a
-  // random field at the wrong offset.
+  // Known executables only; do not read a random field at the wrong offset on
+  // another title.
   char mod[MAX_PATH] = {0};
   if (GetModuleFileNameA(NULL, mod, MAX_PATH) <= 0) return false;
   CharLowerA(mod);
-  if (!strstr(mod, "age2_x1")) return false;
   HMODULE exe = GetModuleHandleA(NULL);
   if (!exe) return false;
-  const volatile unsigned long* flag =
-      (const volatile unsigned long*)((unsigned char*)exe + 0x2B4E24u);
-  return *flag != 0;
+  if (strstr(mod, "age2_x1")) {
+    const volatile unsigned long* flag =
+        (const volatile unsigned long*)((unsigned char*)exe + 0x2B4E24u);
+    return *flag != 0;
+  }
+  if (strstr(mod, "empires2")) {
+    const uint32_t ui =
+        *(const volatile uint32_t*)((unsigned char*)exe + 0x2633D4u);
+    if (ui < 0x10000u || ui >= 0x7FFF0000u) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (!VirtualQuery((const void*)(uintptr_t)ui, &mbi, sizeof(mbi)))
+      return false;
+    if (mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+      return false;
+    }
+    const uintptr_t end =
+        (uintptr_t)mbi.BaseAddress + (uintptr_t)mbi.RegionSize;
+    if (end < (uintptr_t)ui + 0x1E0u) return false;
+    const uint32_t state =
+        *(const volatile uint32_t*)((uintptr_t)ui + 0x1DCu);
+    return state == 5u || state == 0u;
+  }
+  return false;
 }
 
 void UpdatePresentationState() {

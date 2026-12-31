@@ -610,29 +610,43 @@ void ButtonUpSend(int which, int ux, int uy) {
 
 // ------------------------------------------------------- game selection state
 //
-// AoE2 (Conquerors 1.0c no-CD repack) is not a source tree we can link against;
-// these offsets were found by memory-diffing snapshots taken with 0, 1 and 2
-// units selected (2026-12-29) and verified across game restarts:
+// Neither Age of Empires II executable is a source tree we can link against;
+// these offsets were found by memory-diffing snapshots with 0, 1 and 2+
+// units selected and verified across game restarts.
+// Age of Empires II: The Conquerors 1.0c (age2_x1.exe), probed 2026-12-29:
 //   exe module base + 0x3A5FEC -> Player* of the local (human) player
 //   Player + 0x268            -> selectedUnitsCount (uint32)
 //   Player + 0x1C0            -> lastSelectedUnit
 //   Player + 0x1C4            -> selectedUnits[] pointers
 //   Unit + 0x36               -> isSelected (uint16)
+// Age of Kings 2.0a (empires2.exe), probed 2026-12-31:
+//   exe module base + 0x33D160 -> Player* of the local (human) player
+//   Player + 0x1218            -> selectedUnitsCount (uint8; verified 0, 1, 2, 3)
+//   Player + 0x1214            -> lastSelectedUnit
+//   Player + 0x17C4            -> any-selection flag (0/1)
 // A test/debug marker `aoe2wxr_selection.txt` with an integer overrides the
 // count (0 = unselected, >0 = selected) so pc_test can exercise both mappings
 // without a real skirmish.
-bool Age2X1Exe() {
-  static int knownExe = -1;
-  if (knownExe < 0) {
+enum GameExeKind {
+  kGameExeNone = 0,
+  kGameExeAoC = 1,  // age2_x1.exe
+  kGameExeAoK = 2,  // empires2.exe
+};
+
+int GetGameExeKind() {
+  static int kind = -1;
+  if (kind < 0) {
+    kind = kGameExeNone;
     char mod[MAX_PATH] = {0};
     if (GetModuleFileNameA(NULL, mod, MAX_PATH) > 0) {
       CharLowerA(mod);
-      knownExe = strstr(mod, "age2_x1") != NULL ? 1 : 0;
-    } else {
-      knownExe = 0;
+      if (strstr(mod, "age2_x1"))
+        kind = kGameExeAoC;
+      else if (strstr(mod, "empires2"))
+        kind = kGameExeAoK;
     }
   }
-  return knownExe == 1;
+  return kind;
 }
 
 int GameSelectionCount(const char** source = nullptr) {
@@ -659,24 +673,35 @@ int GameSelectionCount(const char** source = nullptr) {
       return v > 60 ? 60 : v;
     }
   }
-  // Offsets below were found in age2_x1.exe (The Conquerors 1.0c PC copy).
-  // Other executables (the base game empires2.exe) have not been probed yet;
-  // return -1 so the press mapping keeps the old safe first-pass behaviour
-  // instead of reading a random struct at the wrong offset.
-  if (!Age2X1Exe()) {
+  // Offsets were probed for age2_x1.exe (Conquerors 1.0c) and empires2.exe
+  // (Age of Kings 2.0a). Any other executable returns -1 so the press mapping
+  // keeps the old safe first-pass behaviour instead of reading a random
+  // struct at the wrong offset.
+  const int kind = GetGameExeKind();
+  uintptr_t slotOffset = 0;
+  uint32_t countOffset = 0;
+  uint32_t countSize = 4;
+  if (kind == kGameExeAoC) {
+    slotOffset = 0x3A5FECu;
+    countOffset = 0x268u;
+    countSize = 4;
+  } else if (kind == kGameExeAoK) {
+    slotOffset = 0x33D160u;
+    countOffset = 0x1218u;
+    countSize = 1;  // low byte; following bytes hold unrelated characters
+  } else {
     static bool loggedUnmapped = false;
     if (!loggedUnmapped) {
       loggedUnmapped = true;
-      Log("selection: game exe is not age2_x1 - selection-state mapping "
-          "disabled for this title (keeping trigger=left, grip=right)");
+      Log("selection: game exe is not age2_x1/empires2 - selection-state "
+          "mapping disabled for this title (keeping trigger=left, grip=right)");
     }
     if (source) *source = "unmapped";
     return -1;
   }
   HMODULE exe = GetModuleHandleA(NULL);
   if (!exe) return 0;
-  const uintptr_t slotAddr =
-      (uintptr_t)exe + 0x3A5FEC;  // Player* global in the repacked exe
+  const uintptr_t slotAddr = (uintptr_t)exe + slotOffset;  // Player* global
   const uint32_t player = *(const volatile uint32_t*)slotAddr;
   if (player < 0x10000u || player >= 0x7FFF0000u) return 0;
   MEMORY_BASIC_INFORMATION mbi = {};
@@ -687,9 +712,12 @@ int GameSelectionCount(const char** source = nullptr) {
   }
   const uintptr_t end =
       (uintptr_t)mbi.BaseAddress + (uintptr_t)mbi.RegionSize;
-  if (end < (uintptr_t)player + 0x26Cu) return 0;
+  if (end < (uintptr_t)player + (uintptr_t)countOffset + countSize) return 0;
   const uint32_t count =
-      *(const volatile uint32_t*)((uintptr_t)player + 0x268u);
+      countSize == 1
+          ? (uint32_t)*(const volatile unsigned char*)((uintptr_t)player +
+                                                       countOffset)
+          : *(const volatile uint32_t*)((uintptr_t)player + countOffset);
   return count <= 60u ? (int)count : 0;
 }
 
@@ -699,12 +727,16 @@ int GameSelectionCount(const char** source = nullptr) {
 // mode id. Snapshots taken with a villager selected in the normal state and
 // while placing a house, logging camp and mining camp (2026-12-31, verified in
 // two separate game sessions) found:
-//   exe module base + 0x3912A0 -> UI/mouse object* (absolute 0x7912A0)
-//   UI + 0x1E4                 -> 7 while a building ghost is active, 0 otherwise
-// Other cursor modes exist (command G gave 113), so the check is the exact
-// placement id 7, not merely non-zero. The World object also holds a
-// placement-preview struct with a 1/0 flag, but its offset inside a heap pool
-// shifted between sessions; this UI field did not.
+//   Conquerors 1.0c (age2_x1.exe):
+//     exe module base + 0x3912A0 -> UI/mouse object* (absolute 0x7912A0)
+//     UI + 0x1E4                 -> 7 while placing, 0 otherwise
+//   Age of Kings 2.0a (empires2.exe), probed 2026-12-31:
+//     exe module base + 0x2633D4 -> UI/mouse object*
+//     UI + 0x1E0                 -> 7 while placing, 0 otherwise
+// Other cursor modes exist (command G gave 113 in both titles), so the check
+// is the exact placement id 7, not merely non-zero. The World object also
+// holds a placement-preview struct with a 1/0 flag, but its offset inside a
+// heap pool shifted between sessions; this UI field did not.
 // A test/debug marker `aoe2wxr_placement.txt` with an integer overrides this
 // (0 = not placing, >0 = placing) so pc_test can exercise the trigger mapping
 // without a real skirmish.
@@ -730,13 +762,22 @@ bool GamePlacementActive(const char** source = nullptr) {
     }
     return v > 0;
   }
-  if (!Age2X1Exe()) {
+  const int kind = GetGameExeKind();
+  uintptr_t slotOffset = 0;
+  uint32_t fieldOffset = 0;
+  if (kind == kGameExeAoC) {
+    slotOffset = 0x3912A0u;
+    fieldOffset = 0x1E4u;
+  } else if (kind == kGameExeAoK) {
+    slotOffset = 0x2633D4u;
+    fieldOffset = 0x1E0u;
+  } else {
     if (source) *source = "unmapped";
     return false;
   }
   HMODULE exe = GetModuleHandleA(NULL);
   if (!exe) return false;
-  const uintptr_t slotAddr = (uintptr_t)exe + 0x3912A0u;  // UI/mouse object*
+  const uintptr_t slotAddr = (uintptr_t)exe + slotOffset;  // UI/mouse object*
   const uint32_t ui = *(const volatile uint32_t*)slotAddr;
   if (ui < 0x10000u || ui >= 0x7FFF0000u) return false;
   MEMORY_BASIC_INFORMATION mbi = {};
@@ -747,8 +788,8 @@ bool GamePlacementActive(const char** source = nullptr) {
   }
   const uintptr_t end =
       (uintptr_t)mbi.BaseAddress + (uintptr_t)mbi.RegionSize;
-  if (end < (uintptr_t)ui + 0x1E8u) return false;
-  return *(const volatile uint32_t*)((uintptr_t)ui + 0x1E4u) == 7u;
+  if (end < (uintptr_t)ui + (uintptr_t)fieldOffset + 4u) return false;
+  return *(const volatile uint32_t*)((uintptr_t)ui + fieldOffset) == 7u;
 }
 
 // AoE2's 2D HUD panels: the resource bar across the top (~25 px at 1024 high),

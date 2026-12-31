@@ -1,31 +1,34 @@
 # State of play – 2026-12-31 update (detail below is the 2026-12-19 refresh)
 
-**2026-12-31 09:45 (owner answers + end-game summary detection; see WORKLOG):**
-- **GRIP while placing now right-clicks to cancel** (`PLACE_CANCEL`, log
-  `(grip placement right)`), keeping the villager selected; normal map GRIP
-  still deselects via ESC when selection > 0; HUD GRIP right-click unchanged.
-- **End-of-game summary flag found and wired** (`src/d3d9_proxy.cpp`):
-  `age2_x1.exe` 1.0c `exe base + 0x2B4E24` (absolute 0x6B4E24) is 1 on the
-  1280x1024 victory/Game-over overlay and the 800x600 Achievements/Score screen,
-  0 in active play/pause/placement, cleared on Play Again. `UpdatePresentationState`
-  forces FLAT with `mode: FLAT (... end-game summary) - MODE_VR=0`; status JSON
-  adds `summary.active`. Verified live with raw-frame dumps through cheat
-  `i r winner` -> Quit Current Game -> Yes -> Achievements -> Play Again, then
-  active TABLE restored.
-- **Pause/menu flicker** fixed earlier by the short-window present-rate gate
-  (`g_recentFps >= 26`) before entering TABLE; F10 pause stays FLAT with no
-  toggles,
-  Escape resumes TABLE.
-- **Building placement detection** (`age2_x1` 1.0c `exe + 0x3912A0` -> UI object,
-  `UI + 0x1E4 == 7`; G command mode is 113 and must not match). In-game trigger
-  while placing sends LEFT click (`PLACE`, log `(trigger PLACE left)`, no drag).
-  `aoe2wxr_placement.txt` and `aoe2wxr_summary.txt` are pc_test-only overrides;
-  owner confirmed B hotkey is only for automation, so the gameplay key filter
-  stays blocked (Enter/Space/X/Y/A/B).
-- Final PC DLL `51AEB254...` (267,264 B) deployed to both PC copy folders;
-  `pc_test pointer -Title x1` **123/123 PASS** including placement trigger,
-  grip placement cancel, and summary FLAT/restore checks. **Not yet
-  PCVR/device-verified by owner**; device staging remains older.
+**2026-12-31 10:30 (both titles now mapped; see WORKLOG):**
+- **Both `age2_x1.exe` (Conquerors 1.0c) and `empires2.exe` (Age of Kings 2.0a)
+  have real selection, placement, and end-game mapping**; unknown exes still
+  fall back safely.
+  - Selection: AoC `exe+0x3A5FEC -> Player+0x268 (uint32)`;
+    AoK `exe+0x33D160 -> Player+0x1218 (uint8)` (verified 0/1/2/3/4 selected).
+  - Placement: AoC `exe+0x3912A0 -> UI+0x1E4 == 7`;
+    AoK `exe+0x2633D4 -> UI+0x1E0 == 7` (command G mode = 113 must not match).
+  - Summary/Game over: AoC `exe+0x2B4E24` is 1 on overlay + score screen;
+    AoK same UI object at `UI+0x1DC` is 5 on the victory/Game-over overlay,
+    0 on the menu/Achievements score screen, 4 in active play/placement.
+    `UpdatePresentationState` forces FLAT with
+    `mode: FLAT (... end-game summary) - MODE_VR=0`; status JSON has
+    `summary.active`.
+- **GRIP while placing** sends RIGHT-click cancel (`PLACE_CANCEL`, log
+  `(grip placement right)`) and keeps the villager selected. Normal map GRIP
+  still sends ESC only when selection > 0; HUD GRIP right-click unchanged.
+- **Pause/menu flicker** fixed by the short-window present-rate gate
+  (`g_recentFps >= 26`); F10 pause stays FLAT with no toggles.
+- **Building placement trigger** sends LEFT click while placing (`PLACE`, log
+  `(trigger PLACE left)`, no drag). `aoe2wxr_placement.txt` and
+  `aoe2wxr_summary.txt` are pc_test-only overrides. Owner confirmed B hotkey is
+  only for automation, so gameplay filter stays blocked (Enter/Space/X/Y/A/B).
+- Final PC DLL `FEADD676...` (267,264 B) deployed to both Conquerors PC copy
+  dirs and the Age of Kings root copy; `pc_test pointer -Title x1` **123/123
+  PASS** and `pc_test pointer -Title aok` **123/123 PASS**. Both titles also
+  verified live with real offsets/status JSON and raw frame dumps (active,
+  placement, victory overlay, score screen, Play Again). **Not yet
+  PCVR/device-verified by owner**; device staging still older.
 
 **2026-12-31 01:00 (pause flicker + placement trigger; see WORKLOG):**
 - Pause/menu flicker fixed by the short-window present-rate gate; building

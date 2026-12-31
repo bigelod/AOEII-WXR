@@ -2366,3 +2366,20 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
 - `src/d3d9_proxy.cpp`: `SummaryFlagActive()` reads the flag (age2_x1 only; throttled `aoe2wxr_summary.txt` marker override for pc_test). `UpdatePresentationState()` treats summary as flat: blocks TABLE entry and leaves TABLE with `mode: FLAT (%dx%d, end-game summary) - MODE_VR=0`. `AeSummaryActive()` exposed; `aoe2wxr_status.json` adds `"summary": {"active": bool}`.
 - Live verification: active status summary=false/mode=table; `i r winner` -> mode FLAT end-game summary, status summary=true/in_game=false; F10 Quit -> Yes -> score screen stayed FLAT with summary=true; Play Again -> summary=false and mode TABLE restored. Temporary probe/debug code reverted; gameplay key filter restored (Enter/Space/X/Y/A/B blocked).
 - Final DLL `51AEB25451C38408FCDE6053653DE97950E938C12799F25EDA7477DC43725505` (267,264 B); `pc_test pointer -Title x1` **123/123 PASS** (placement trigger left click, grip placement right-click cancel, summary FLAT/restore, plus prior coverage). Deployed to both PC copy folders. PCVR/device verification still owner's next step; device staging remains older.
+
+### 2026-12-31 10:30 - Base game (Age of Kings empires2.exe) probes + mappings, all three states wired
+- Probed Age of Kings 2.0a `empires2.exe` with the same snapshot/raw-frame-dump method (temporary probe build allowing all keys + BMP frame dump, reverted afterwards).
+- Selection state (verified 0, 1, 2, 3, 4 selected via click/drag; stable across processes):
+  - `exe module base + 0x33D160 -> Player*`
+  - `Player + 0x1218 -> selectedUnitsCount` as a **uint8 low byte** (following bytes hold unrelated characters; initial dword read failed when the high bytes were non-zero)
+  - `Player + 0x1214 -> lastSelectedUnit`, `Player + 0x17C4 -> any-selection flag`
+- Building placement:
+  - `exe module base + 0x2633D4 -> UI/mouse object*`
+  - `UI + 0x1E0 == 7` while a building ghost is active (house/logging/mining all 7; command G alone = 113; normal 0), exactly parallel to AoC UI+0x1E4.
+- End-game summary/overlay:
+  - Same UI object at `UI + 0x1DC`: 4 = active match/placement, 5 = victory/"Game over" overlay (1920x1080), 0 = menu/Achievements score screen (800x600).
+  - Rejected `0x6633E0`: it pulses 0/1 on a ~1s timer (confirmed by 100ms sampling); `0x661A00` is an unrelated array byte.
+  - Wired `SummaryFlagActive()` for empires2 as UI+0x1DC in {0,5}; verified live via status/log: active false/TABLE, cheat `i r winner` -> summary true and `mode: FLAT (1920x1080, end-game summary) - MODE_VR=0` in ~2s, auto score screen 800x600 stays flat/summary true, Play Again -> summary false/TABLE at 1920x1080.
+- `src/input/pointer.cpp`: `GetGameExeKind()` distinguishes age2_x1 (AoC) and empires2 (AoK); selection and placement offset sets skip unknown exes with the old fallback. `src/d3d9_proxy.cpp` summary flag uses AoC 0x6B4E24 or AoK UI+0x1DC.
+- Live base-game status JSON verified: drag select count 4, B+E placement true / right-click cancel false / G-alone false, summary true + FLAT at victory/score and false + TABLE after Play Again.
+- Final DLL `FEADD6767AC0E8CB70D5C028222B5A867A8780EB80F9E42E7CA092C09AD4BCEB` (267,264 B), deployed to both Conquerors PC copy dirs and the Age of Kings root copy. `pc_test pointer -Title x1` **123/123 PASS** and `pc_test pointer -Title aok` **123/123 PASS** (pc_test summary log regex generalized to any resolution); both titles had been probed live with the real offsets before the marker-only pc_test run. Device staging still older; owner PCVR/device verification pending for both titles.
