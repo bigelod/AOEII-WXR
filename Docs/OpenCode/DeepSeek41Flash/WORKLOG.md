@@ -2306,3 +2306,30 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
 - Reverted the temporary 0.62 gauntlet scale in composite.cpp (it would double-shrink once the capture zoom is gone; original model size should now look right). Added comment explaining.
 - Owner request: trigger over a 2D UI panel must always be a left click even with units selected. Added PointerUiPanelAt(px,py): top 2.6% (resource bar), bottom 17% (command/minimap panel, y>=0.83), or anywhere while game menu/modal (AeInGame()==0 || AeGameIdle()!=0). In-game trigger maps UI hits to left/allowDrag=false with log (trigger UI left) and last_action UI_LEFT; status JSON has pointer.ui_panel. Focused test added to pc_test pointer (not run per owner: install only).
 - Built mod DLL 6436958B... (265,216 B), installed into both PC copy d3d9.dll slots; relay selftest PASS; committed; PCVR test deferred by owner.
+
+### 2026-12-30 23:36 - PCVR follow-up: stateful InputAPI mouse forwarding, main swapchain resize, click/selection diagnostics
+- Owner reported after the WGC pool fix: pitch/roll much better, but table still
+  moves too much with head position; grip deselect/left-trigger unit actions and
+  PCVR click-and-drag seemed broken.
+- Relay bugs found:
+  1. input_forward.cpp ForwardMouseButtons sent every M mouse message as a
+     50ms down-up pulse and slept inside the relay main loop. A held trigger
+     drag could never stay down (button auto-released after 50ms), and the
+     50ms tracking freeze caused pose jumps on wake (false drag detection /
+     broken clicks). Now stateful edges: false->true sends down, true->false
+     sends up; no Sleep; wheel tick on false->true; ReleaseForwardedMouse on
+     shutdown. Test script sends a trailing all-false M.
+  2. PollPresentationCaptures did not resize g_mainLayer's swapchain when
+     capture.width/height changed (1280x1024 capture blitted into old
+     800x600 swapchain). Now calls CreateLayerSwapchain on capture size
+     change (logs present: main swapchain resized to ...).
+- Mod: added pointer: selection after click = N log after every non-posted
+  left click so real selection success/failure is visible without the status
+  marker. Rebuilt DLL 6882F804... (265,216 B), installed PC copy. Relay exe
+  15418AFD... installed Release; selftest PASS.
+- Observation from the log: during the run, grip near the border grabbed the
+  table twice, moving it from the config default (x=-0.08 y=1.05 z=0 scale=1)
+  to y=0.658 z=-0.494 (then y=0.88 z=-0.115), much closer/lower than intended;
+  that amplifies natural head-translation parallax. A fresh game restores the
+  config table. Re-test translation after restart before changing any camera
+  math.

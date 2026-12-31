@@ -901,6 +901,9 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
       }
       Log("pointer: %s click released at press pixel (%d,%d) surface=%s",
           PressLabel(b), b.px, b.py, SurfaceName(b.surface));
+      if (!b.posted && which == 0 && b.mouse == 0) {
+        Log("pointer: selection after click = %d", GameSelectionCount());
+      }
       if (b.modifier && !b.posted) ScheduleDoubleClick(b.px, b.py);
     } else {
       Log("pointer: %s drag released at (%d,%d)", PressLabel(b), ux, uy);
