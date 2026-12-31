@@ -2333,3 +2333,13 @@ ame= sanitized), optional duration_ms+ps, atomic PNG writes
   that amplifies natural head-translation parallax. A fresh game restores the
   config table. Re-test translation after restart before changing any camera
   math.
+
+### 2026-12-30 23:50 - Pause/table switching speed, HUD-grip right-click fallback, selection confirmed working
+- PCVR run confirmed click-drag, click-select, GO right-click and HUD left-click all work with the stateful relay input forwarding (and selection memory offset was valid; logs show selection=1 -> RIGHT down trigger GO; ESC clears selection back to 0). Removed temporary test game click marker afterwards.
+- Pause/table mode switching sped up in src/d3d9_proxy.cpp:
+  - Root cause of the long delay: UpdatePresentationState() returned early until the 500 ms fps-sample tick, so quiet/armed state changes were only evaluated twice a second no matter the thresholds.
+  - FPS sampling stays at 500 ms but the state machine now runs on every present/pump tick.
+  - Quiet threshold 150 ms (was 400), enter arm 80 ms (was 500), leave arm 40 ms (was 400), sustained 800-wide 800 ms (was 2000); AeGameIdle 150 ms (was 250); pump failure back-off 140 ms. Pause/menu now flips FLAT in ~190 ms and resume flips TABLE in ~80 ms.
+- GRIP over HUD: src/input/pointer.cpp now sends a right-click (GO fallback) instead of ESC deselect when the pointer is over the top/bottom/middle UI panel in a match; normal map GRIP still deselects via ESC. Log suffix (grip HUD right), last_action HUD_RIGHT.
+- 	ools/pc_test/pc_test.ps1 adds trigger-HUD left-click and grip-HUD right-click checks; moved the grip-deselect check's aim off the HUD. PC matrix pointer-x1 **109/109 PASS** on DLL 280A3CAA....
+- Latest DLL 280A3CAA... installed in both PC copy folders; relay stopped after the test.

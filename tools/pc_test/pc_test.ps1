@@ -431,7 +431,22 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Expect-Log 'pointer: LEFT click released at press pixel' 'trigger UI left click release' 3000 | Out-Null
   Start-Sleep -Milliseconds 300
 
+  # 2c. Over that same bottom HUD panel, GRIP is a right-click fallback (not
+  #     ESC): if the HUD assumption is ever wrong the game still gets GO.
+  $script:synth.ClearCaptures()
+  $script:synth.SetButton(12, $true)
+  $grhud = Expect-Log 'pointer: RIGHT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI.*grip HUD right' 'grip over bottom HUD sends right click' 3000
+  Add-Result 'grip over bottom HUD panel is a right click fallback' ([bool]$grhud) ("down=" + $(if ($grhud) { $grhud.Value } else { 'none' }))
+  Start-Sleep -Milliseconds 80
+  $inMsgs = $script:synth.GetInputMessages()
+  Add-Result 'grip HUD right wire message' ([bool]($inMsgs | Where-Object { $_ -eq 'M,false,true,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
+  $script:synth.SetButton(12, $false)
+  Expect-Log 'pointer: RIGHT click released at press pixel' 'grip HUD right click release' 3000 | Out-Null
+  Start-Sleep -Milliseconds 300
+
   # Grip with a unit selected: deselect via ESC, no mouse-button message.
+  # Move the ray off the HUD first: over the HUD grip is the right-click fallback.
+  Ensure-AimHit $p6x $p6y $fw $fh 'grip deselect ground' | Out-Null
   $script:synth.ClearCaptures()
   $script:synth.SetButton(12, $true)
   Expect-Log 'pointer: GRIP deselect armed \(selection=1' 'grip deselect armed' 3000 | Out-Null

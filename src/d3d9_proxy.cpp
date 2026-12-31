@@ -547,9 +547,10 @@ extern "C" bool g_texSurfRestore(IDirect3DDevice9* dev);  // composite.cpp
 // tracking, and it catches F10, Alt+D and pause with one rule.
 //
 // Hysteresis, because a single missed present must not flash the view: entering
-// needs 500 ms of continuous presenting, leaving needs 400 ms of quiet. The
-// idle pump presents while the game is quiet but deliberately does not count as
-// a game present, so quiet can be measured at all.
+// needs 80 ms of continuous presenting, leaving needs 40 ms after 150 ms of
+// quiet (so a pause/menu flips flat in ~190 ms instead of ~1 s). The idle pump
+// presents while the game is quiet but deliberately does not count as a game
+// present, so quiet can be measured at all.
 bool g_inGame = false;
 long g_fpsSamplePresents = 0;
 DWORD g_fpsSampleAt = 0;
@@ -560,21 +561,27 @@ DWORD g_presentSince = 0;  // sustained-presenting timer (the 800-wide match cas
 
 void UpdatePresentationState() {
   const DWORD now = GetTickCount();
+  bool sampled = false;
   if (!g_fpsSampleAt) {
     g_fpsSampleAt = now;
     g_fpsSamplePresents = g_presents;
-    return;
+  } else {
+    const DWORD dt = now - g_fpsSampleAt;
+    if (dt >= 500) {
+      const long frames = g_presents - g_fpsSamplePresents;
+      if (dt > 0) g_fps = (float)frames * 1000.0f / (float)dt;
+      g_fpsSampleAt = now;
+      g_fpsSamplePresents = g_presents;
+      sampled = true;
+    }
   }
-  const DWORD dt = now - g_fpsSampleAt;
-  if (dt < 500) return;
-  const long frames = g_presents - g_fpsSamplePresents;
-  g_fps = (float)frames * 1000.0f / (float)dt;
-  g_fpsSampleAt = now;
-  g_fpsSamplePresents = g_presents;
 
   // Sniffing line, 1 Hz at verbose: this is the timeline the owner's
   // "I am in a menu now / I am in game now" announcements are matched against.
-  if (wxr::Verbose()) {
+  // NOTE: fps is only sampled every 500 ms, but the state machine below must
+  // run on every present/pump tick, or a pause/resume switch waits up to 500 ms
+  // for the sampling branch instead of the quiet/armed thresholds.
+  if (wxr::Verbose() && sampled) {
     static DWORD lastState = 0;
     if (now - lastState > 1000) {
       lastState = now;
@@ -597,11 +604,11 @@ void UpdatePresentationState() {
   const bool menuMode = (g_srcW > 0 && g_srcW < 1280);
 
   // Presents, not frame rate: "is the game drawing right now" is the modal
-  // test. 400 ms is longer than a match's own hiccup and far shorter than it
-  // takes a player to notice a frozen diplomacy screen.
+  // test. 150 ms is about 9 missed 60 Hz frames: long enough to survive a
+  // normal hitch, short enough that a pause/menu switches promptly.
   const unsigned long quietMs =
       g_lastGamePresentMs ? (unsigned long)(now - g_lastGamePresentMs) : 999999ul;
-  const bool presenting = quietMs < 400;
+  const bool presenting = quietMs < 150;
 
   // Sustained presenting at exactly 800 wide: a match configured at
   // 800x600 (empires2 on device, measured 2026-12-08: sync ID stayed 0
@@ -617,12 +624,12 @@ void UpdatePresentationState() {
   }
   const bool sustainedPresent =
       (g_srcW >= 800 && g_srcW < 1280 && g_presentSince &&
-       (now - g_presentSince) > 2000);
+       (now - g_presentSince) > 800);
 
   if (!g_inGame) {
     if ((!menuMode && presenting) || sustainedPresent) {
       if (!g_enterArmedAt) g_enterArmedAt = now;
-      if (now - g_enterArmedAt > 500) {
+      if (now - g_enterArmedAt > 80) {
         g_inGame = true;
         g_leaveArmedAt = 0;
         wxr::Log("mode: TABLE (%dx%d, %0.0f fps%s) - MODE_VR=1", g_srcW, g_srcH,
@@ -634,7 +641,7 @@ void UpdatePresentationState() {
   } else {
     if ((menuMode && !sustainedPresent) || !presenting) {
       if (!g_leaveArmedAt) g_leaveArmedAt = now;
-      if (now - g_leaveArmedAt > 400) {
+      if (now - g_leaveArmedAt > 40) {
         g_inGame = false;
         g_enterArmedAt = 0;
         if (menuMode)
@@ -907,7 +914,7 @@ DWORD WINAPI IdlePresentThread(LPVOID) {
           wxr::Log("idle: pump stopping after %d failures", g_pumpFailures);
           g_freerun = false;
         }
-        g_lastGamePresentMs = GetTickCount() - 380;  // ~500 ms back-off
+        g_lastGamePresentMs = GetTickCount() - 140;  // ~150 ms quiet-state back-off
         LeaveCriticalSection(&g_presentLock);
         continue;
       }
@@ -1661,7 +1668,7 @@ extern "C" void AeSetOurStretch(int on) { g_inOurStretch = (on != 0); }
 
 extern "C" int AeGameIdle() {
   if (!g_lastGamePresentMs) return 1;
-  return (GetTickCount() - g_lastGamePresentMs) > 250;
+  return (GetTickCount() - g_lastGamePresentMs) > 150;
 }
 
 extern "C" int AeWrapperScales() {

@@ -739,6 +739,7 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     b.allowDrag = false;
     int sel = 0;
     bool uiLeft = false;
+    bool gripHudRight = false;
     if (b.posted) {
       // Menus keep their existing mouse channel: trigger left, grip right.
       b.mouse = which;
@@ -771,14 +772,27 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
         b.mouse = 1;
         b.allowDrag = true;
       } else {
-        b.deselect = true;
-        b.mouse = -1;
+        // Over a HUD panel, GRIP is a right-click fallback rather than ESC:
+        // the trigger there is forced to a left UI click, so if that HUD
+        // assumption is ever wrong GRIP still gives the game its GO/right
+        // click and the match stays playable.
+        int probePx = 0, probePy = 0;
+        const bool overUi =
+            PressPixel(probePx, probePy) && PointerUiPanelAt(probePx, probePy);
+        if (overUi) {
+          b.mouse = 1;
+          b.allowDrag = false;
+          gripHudRight = true;
+        } else {
+          b.deselect = true;
+          b.mouse = -1;
+        }
       }
     }
     if (b.deselect) SetLastAction("DESELECT_ARMED");
     else if (b.posted) SetLastAction(b.mouse == 1 ? "MENU_RIGHT" : "MENU_LEFT");
     else if (which == 0) SetLastAction(b.mouse == 1 ? "GO" : (uiLeft ? "UI_LEFT" : "SELECT"));
-    else SetLastAction("RIGHT");
+    else SetLastAction(gripHudRight ? "HUD_RIGHT" : "RIGHT");
     int px = 0, py = 0;
     if (!b.deselect) {
       if (!PressPixel(px, py)) {
@@ -829,7 +843,7 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
       Log("pointer: GRIP deselect armed (selection=%d, pixel=(%d,%d))", sel,
           px, py);
     } else {
-      Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s%s%s",
+      Log("pointer: %s down surface=%s pixel=(%d,%d) via %s%s%s%s%s",
           PressLabel(b), SurfaceName(b.surface), px, py,
           b.posted ? "POSTED" : "INPUTAPI",
           dbl ? " (double-click window)" : "",
@@ -837,7 +851,8 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
           (!b.posted && which == 0)
               ? (b.mouse == 1 ? " (trigger GO)"
                               : (uiLeft ? " (trigger UI left)" : " (trigger SELECT)"))
-              : "");
+              : "",
+          (!b.posted && which == 1 && gripHudRight) ? " (grip HUD right)" : "");
     }
     return;
   }
