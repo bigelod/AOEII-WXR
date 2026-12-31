@@ -621,6 +621,20 @@ void ButtonUpSend(int which, int ux, int uy) {
 // A test/debug marker `aoe2wxr_selection.txt` with an integer overrides the
 // count (0 = unselected, >0 = selected) so pc_test can exercise both mappings
 // without a real skirmish.
+bool Age2X1Exe() {
+  static int knownExe = -1;
+  if (knownExe < 0) {
+    char mod[MAX_PATH] = {0};
+    if (GetModuleFileNameA(NULL, mod, MAX_PATH) > 0) {
+      CharLowerA(mod);
+      knownExe = strstr(mod, "age2_x1") != NULL ? 1 : 0;
+    } else {
+      knownExe = 0;
+    }
+  }
+  return knownExe == 1;
+}
+
 int GameSelectionCount(const char** source = nullptr) {
   if (source) *source = "game";
   char marker[MAX_PATH];
@@ -649,21 +663,13 @@ int GameSelectionCount(const char** source = nullptr) {
   // Other executables (the base game empires2.exe) have not been probed yet;
   // return -1 so the press mapping keeps the old safe first-pass behaviour
   // instead of reading a random struct at the wrong offset.
-  static int knownExe = -1;
-  if (knownExe < 0) {
-    char mod[MAX_PATH] = {0};
-    if (GetModuleFileNameA(NULL, mod, MAX_PATH) > 0) {
-      CharLowerA(mod);
-      knownExe = strstr(mod, "age2_x1") != NULL ? 1 : 0;
-    } else {
-      knownExe = 0;
-    }
-    if (!knownExe) {
+  if (!Age2X1Exe()) {
+    static bool loggedUnmapped = false;
+    if (!loggedUnmapped) {
+      loggedUnmapped = true;
       Log("selection: game exe is not age2_x1 - selection-state mapping "
           "disabled for this title (keeping trigger=left, grip=right)");
     }
-  }
-  if (!knownExe) {
     if (source) *source = "unmapped";
     return -1;
   }
@@ -685,6 +691,64 @@ int GameSelectionCount(const char** source = nullptr) {
   const uint32_t count =
       *(const volatile uint32_t*)((uintptr_t)player + 0x268u);
   return count <= 60u ? (int)count : 0;
+}
+
+// ------------------------------------------------------- building placement
+//
+// While a building ghost is being placed the game's UI/cursor state holds a
+// mode id. Snapshots taken with a villager selected in the normal state and
+// while placing a house, logging camp and mining camp (2026-12-31, verified in
+// two separate game sessions) found:
+//   exe module base + 0x3912A0 -> UI/mouse object* (absolute 0x7912A0)
+//   UI + 0x1E4                 -> 7 while a building ghost is active, 0 otherwise
+// Other cursor modes exist (command G gave 113), so the check is the exact
+// placement id 7, not merely non-zero. The World object also holds a
+// placement-preview struct with a 1/0 flag, but its offset inside a heap pool
+// shifted between sessions; this UI field did not.
+// A test/debug marker `aoe2wxr_placement.txt` with an integer overrides this
+// (0 = not placing, >0 = placing) so pc_test can exercise the trigger mapping
+// without a real skirmish.
+bool GamePlacementActive(const char** source = nullptr) {
+  if (source) *source = "game";
+  char marker[MAX_PATH];
+  _snprintf_s(marker, sizeof(marker), _TRUNCATE, "%s\\aoe2wxr_placement.txt",
+              ModuleDir());
+  HANDLE h = CreateFileA(marker, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE) {
+    char b[32] = {0};
+    DWORD got = 0;
+    ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+    CloseHandle(h);
+    const int v = atoi(b);
+    if (source) *source = "marker";
+    static int lastLogged = -1;
+    if (v != lastLogged) {
+      lastLogged = v;
+      Log("placement: aoe2wxr_placement.txt override active=%d (test marker)",
+          v > 0 ? 1 : 0);
+    }
+    return v > 0;
+  }
+  if (!Age2X1Exe()) {
+    if (source) *source = "unmapped";
+    return false;
+  }
+  HMODULE exe = GetModuleHandleA(NULL);
+  if (!exe) return false;
+  const uintptr_t slotAddr = (uintptr_t)exe + 0x3912A0u;  // UI/mouse object*
+  const uint32_t ui = *(const volatile uint32_t*)slotAddr;
+  if (ui < 0x10000u || ui >= 0x7FFF0000u) return false;
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (!VirtualQuery((const void*)(uintptr_t)ui, &mbi, sizeof(mbi))) return false;
+  if (mbi.State != MEM_COMMIT ||
+      (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+    return false;
+  }
+  const uintptr_t end =
+      (uintptr_t)mbi.BaseAddress + (uintptr_t)mbi.RegionSize;
+  if (end < (uintptr_t)ui + 0x1E8u) return false;
+  return *(const volatile uint32_t*)((uintptr_t)ui + 0x1E4u) == 7u;
 }
 
 // AoE2's 2D HUD panels: the resource bar across the top (~25 px at 1024 high),
@@ -739,6 +803,7 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     b.allowDrag = false;
     int sel = 0;
     bool uiLeft = false;
+    bool placing = false;
     bool gripHudRight = false;
     if (b.posted) {
       // Menus keep their existing mouse channel: trigger left, grip right.
@@ -747,7 +812,9 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     } else if (which == 0) {
       // In-game TRIGGER: select (left) until a unit is selected, then GO
       // (right-click), EXCEPT over a 2D HUD panel (top/bottom bar, or a
-      // middle menu) where the trigger is always a left click for UI buttons.
+      // middle menu) where the trigger is always a left click for UI buttons,
+      // and EXCEPT while placing a building (the ghost must be placed with a
+      // left click even though the villager is still selected).
       // Only the left SELECT click can drag-select; GO never right-drags.
       // sel < 0 means this exe's state is not mapped yet -> old first pass.
       sel = GameSelectionCount();
@@ -758,6 +825,10 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
         b.mouse = 0;
         b.allowDrag = false;
         uiLeft = true;
+      } else if (GamePlacementActive()) {
+        b.mouse = 0;
+        b.allowDrag = false;  // placement click, never a drag-select
+        placing = true;
       } else {
         b.mouse = (sel > 0) ? 1 : 0;
         b.allowDrag = (b.mouse == 0);
@@ -791,7 +862,9 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     }
     if (b.deselect) SetLastAction("DESELECT_ARMED");
     else if (b.posted) SetLastAction(b.mouse == 1 ? "MENU_RIGHT" : "MENU_LEFT");
-    else if (which == 0) SetLastAction(b.mouse == 1 ? "GO" : (uiLeft ? "UI_LEFT" : "SELECT"));
+    else if (which == 0)
+      SetLastAction(b.mouse == 1 ? "GO"
+                                : (uiLeft ? "UI_LEFT" : (placing ? "PLACE" : "SELECT")));
     else SetLastAction(gripHudRight ? "HUD_RIGHT" : "RIGHT");
     int px = 0, py = 0;
     if (!b.deselect) {
@@ -849,8 +922,11 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
           dbl ? " (double-click window)" : "",
           b.modifier ? " (double-click modifier)" : "",
           (!b.posted && which == 0)
-              ? (b.mouse == 1 ? " (trigger GO)"
-                              : (uiLeft ? " (trigger UI left)" : " (trigger SELECT)"))
+              ? (b.mouse == 1
+                     ? " (trigger GO)"
+                     : (uiLeft ? " (trigger UI left)"
+                               : (placing ? " (trigger PLACE left)"
+                                          : " (trigger SELECT)")))
               : "",
           (!b.posted && which == 1 && gripHudRight) ? " (grip HUD right)" : "");
     }
@@ -1334,6 +1410,9 @@ void PointerGetStatus(PointerStatus* out) {
   const char* selSource = "game";
   out->selectionCount = GameSelectionCount(&selSource);
   out->selectionSource = selSource;
+  const char* placeSource = "game";
+  out->placementActive = GamePlacementActive(&placeSource);
+  out->placementSource = placeSource;
   out->lastAction = g_lastAction;
   out->stickScroll = g_stickScroll;
   out->inputApiFailures = g_inputApiFailures;

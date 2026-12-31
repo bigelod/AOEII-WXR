@@ -558,6 +558,9 @@ float g_fps = 0.0f;
 DWORD g_enterArmedAt = 0;
 DWORD g_leaveArmedAt = 0;
 DWORD g_presentSince = 0;  // sustained-presenting timer (the 800-wide match case)
+DWORD g_rateWindowStart = 0;
+long g_rateWindowBase = 0;
+float g_recentFps = 0.0f;  // presents in the last ~200 ms, short-window entry gate
 
 void UpdatePresentationState() {
   const DWORD now = GetTickCount();
@@ -603,6 +606,25 @@ void UpdatePresentationState() {
   // (desktop) / 1024x768 if configured so (sustained rule below).
   const bool menuMode = (g_srcW > 0 && g_srcW < 1280);
 
+  // Short-window present rate. A paused/menu game still presents the odd frame
+  // (menu redraw/input) but not continuously; with only a quiet-time test a
+  // single frame re-entered TABLE for ~150 ms and flickered. Sampling the
+  // presents delivered in ~200 ms separates a live match (~60 fps) from those
+  // sparse menu frames. The window advances on pump ticks too, so an idle game
+  // decays to 0 without any presents.
+  if (!g_rateWindowStart) {
+    g_rateWindowStart = now;
+    g_rateWindowBase = g_presents;
+  } else {
+    const DWORD rateDt = now - g_rateWindowStart;
+    if (rateDt >= 200) {
+      g_recentFps = (float)(g_presents - g_rateWindowBase) * 1000.0f /
+                    (float)rateDt;
+      g_rateWindowStart = now;
+      g_rateWindowBase = g_presents;
+    }
+  }
+
   // Presents, not frame rate: "is the game drawing right now" is the modal
   // test. 150 ms is about 9 missed 60 Hz frames: long enough to survive a
   // normal hitch, short enough that a pause/menu switches promptly.
@@ -627,7 +649,11 @@ void UpdatePresentationState() {
        (now - g_presentSince) > 800);
 
   if (!g_inGame) {
-    if ((!menuMode && presenting) || sustainedPresent) {
+    // Enter TABLE only on a genuinely live frame stream: at least ~26 fps in
+    // the short window (a 60 fps match easily passes; sparse menu frames and a
+    // single Present do not), or the sustained 800-wide match rule.
+    if ((!menuMode && presenting && g_recentFps >= 26.0f) ||
+        sustainedPresent) {
       if (!g_enterArmedAt) g_enterArmedAt = now;
       if (now - g_enterArmedAt > 80) {
         g_inGame = true;

@@ -444,6 +444,22 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Expect-Log 'pointer: RIGHT click released at press pixel' 'grip HUD right click release' 3000 | Out-Null
   Start-Sleep -Milliseconds 300
 
+  # 2d. While placing a building ghost the villager is still selected, but
+  #     trigger must be a LEFT click (place the building), not GO/right-click.
+  Ensure-AimHit $p2x $p2y $fw $fh 'trigger placement' | Out-Null
+  Set-Content -LiteralPath $markerPlacement -Value '1' -Encoding ASCII
+  $script:synth.ClearCaptures()
+  $script:synth.SetButton(18, $true)
+  $pldown = Expect-Log 'pointer: LEFT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI.*trigger PLACE left' 'trigger while placing sends left click' 3000
+  Add-Result 'trigger while placing a building is a left click' ([bool]$pldown) ("down=" + $(if ($pldown) { $pldown.Value } else { 'none' }))
+  Start-Sleep -Milliseconds 80
+  $inMsgs = $script:synth.GetInputMessages()
+  Add-Result 'trigger placement left wire message' ([bool]($inMsgs | Where-Object { $_ -eq 'M,true,false,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
+  $script:synth.SetButton(18, $false)
+  Expect-Log 'pointer: LEFT click released at press pixel' 'trigger placement left click release' 3000 | Out-Null
+  Set-Content -LiteralPath $markerPlacement -Value '0' -Encoding ASCII
+  Start-Sleep -Milliseconds 300
+
   # Grip with a unit selected: deselect via ESC, no mouse-button message.
   # Move the ray off the HUD first: over the HUD grip is the right-click fallback.
   Ensure-AimHit $p6x $p6y $fw $fh 'grip deselect ground' | Out-Null
@@ -801,6 +817,7 @@ try {
       $markerClicks = Join-Path $exeDir 'aoe2wxr_clicks.txt'
       $markerDblclick = Join-Path $exeDir 'aoe2wxr_dblclick.txt'
       $markerSelection = Join-Path $exeDir 'aoe2wxr_selection.txt'
+      $markerPlacement = Join-Path $exeDir 'aoe2wxr_placement.txt'
       $markerFlat = Join-Path $exeDir 'aoe2wxr_flat.txt'
       $markerAnalysis = Join-Path $exeDir 'aoe2wxr_analysis.txt'
       $tableFile = Join-Path $exeDir 'aoe2wxr_table.txt'
@@ -809,6 +826,7 @@ try {
       Backup-File $markerClicks $backupDir 'clicks.txt' $files
       Backup-File $markerDblclick $backupDir 'dblclick.txt' $files
       Backup-File $markerSelection $backupDir 'selection.txt' $files
+      Backup-File $markerPlacement $backupDir 'placement.txt' $files
       Backup-File $markerFlat $backupDir 'flat.txt' $files
       Backup-File $markerAnalysis $backupDir 'analysis.txt' $files
       Backup-File $tableFile $backupDir 'table.txt' $files
@@ -816,8 +834,9 @@ try {
       # Start from clean transient state for this title. Selection stays
       # pinned to 0 by the test marker (the real skirmish may select a unit
       # from our injected clicks); tests that need a selection write 1.
-      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerFlat, $markerAnalysis -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerPlacement, $markerFlat, $markerAnalysis -Force -ErrorAction SilentlyContinue
       Set-Content -LiteralPath $markerSelection -Value '0' -Encoding ASCII
+      Set-Content -LiteralPath $markerPlacement -Value '0' -Encoding ASCII
       New-Item -ItemType File -Path $markerFreerun -Force | Out-Null
       New-Item -ItemType File -Path $markerVerbose -Force | Out-Null
       if ($Scenario -eq 'pointer') {

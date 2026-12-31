@@ -81,6 +81,8 @@ struct PointerStatus {
   int grabHand = -1;
   int selectionCount = -1;
   const char* selectionSource = "unmapped";
+  bool placementActive = false;
+  const char* placementSource = "unmapped";
   const char* lastAction = "none";
   const char* stickScroll = "none";
   unsigned inputApiFailures = 0;

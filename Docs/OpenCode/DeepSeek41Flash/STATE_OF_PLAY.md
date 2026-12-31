@@ -1,4 +1,24 @@
-# State of play – 2026-12-29 update (detail below is the 2026-12-19 refresh)
+# State of play – 2026-12-31 update (detail below is the 2026-12-19 refresh)
+
+**2026-12-31 01:00 (pause flicker + placement trigger; see WORKLOG):**
+- **Pause/menu flicker fixed** in `src/d3d9_proxy.cpp`: short-window (~200 ms)
+  present-rate gate (`g_recentFps >= 26`) before entering TABLE, so a single
+  sparse pause-menu present no longer flips back to the 3D table. Verified live
+  on PC across a fresh start: F10 pause logs FLAT once and stays flat >3 s with
+  zero toggles; Escape resume logs TABLE. End-of-game summary still needs owner
+  verification.
+- **Building placement detection wired into pointer trigger:** `age2_x1` 1.0c
+  `exe + 0x3912A0` -> UI/cursor object; `UI + 0x1E4 == 7` while placing a
+  building ghost (house/logging/mining all 7; command G mode is 113 and must
+  not match). Verified across multiple game sessions and via fresh live
+  `aoe2wxr_status.json` checks. In-game trigger over the map while placing now
+  sends a **LEFT click** (`PLACE`, log `(trigger PLACE left)`, no drag-select)
+  instead of GO/right-click; HUD and GRIP rules unchanged. `aoe2wxr_placement.txt`
+  is a pc_test-only override; status JSON now includes `placement`.
+- Final PC DLL `779DB24E...` (266,240 B) deployed to both PC copy folders;
+  `pc_test pointer -Title x1` **114/114 PASS** including placement trigger
+  tests. **Not yet PCVR/device-verified by owner**; device staging remains
+  older. Committed after this update.
 
 **2026-12-29 later (agent analysis tooling; see WORKLOG 16:30-16:45):**
 - Mod: optional `aoe2wxr_status.json` (gated by `aoe2wxr_analysis.txt`, off by

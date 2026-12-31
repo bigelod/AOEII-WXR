@@ -697,6 +697,7 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               "\"left_pos\": [%.3f, %.3f, %.3f], "
               "\"right_pos\": [%.3f, %.3f, %.3f]},\n"
               "  \"selection\": {\"count\": %d, \"source\": \"%s\"},\n"
+              "  \"placement\": {\"active\": %s, \"source\": \"%s\"},\n"
               "  \"pointer\": {\"hit_valid\": %s, \"surface\": \"%s\", "
               "\"hand\": %d, \"pixel\": [%d, %d], \"uv\": [%.3f, %.3f], "
               "\"world\": [%.3f, %.3f, %.3f], \"border_visible\": %s, "
@@ -711,6 +712,7 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               st.stickRight[0], st.stickRight[1], st.left.p[0], st.left.p[1],
               st.left.p[2], st.right.p[0], st.right.p[1], st.right.p[2],
               ps.selectionCount, ps.selectionSource,
+              ps.placementActive ? "true" : "false", ps.placementSource,
               ps.hitValid ? "true" : "false", surface, ps.hand, ps.px, ps.py,
               ps.u, ps.v, ps.world[0], ps.world[1], ps.world[2],
               ps.borderVisible ? "true" : "false",
