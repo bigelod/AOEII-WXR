@@ -805,6 +805,7 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     bool uiLeft = false;
     bool placing = false;
     bool gripHudRight = false;
+    bool gripPlacementRight = false;
     if (b.posted) {
       // Menus keep their existing mouse channel: trigger left, grip right.
       b.mouse = which;
@@ -834,9 +835,10 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
         b.allowDrag = (b.mouse == 0);
       }
     } else {
-      // In-game GRIP: always deselect. No mouse button is sent; ESC is
-      // posted on release only if something is actually selected (so an
-      // empty grip never opens the game menu).
+      // In-game GRIP: normally deselect via posted ESC on release, only if
+      // something is selected (so an empty grip never opens the game menu).
+      // Exceptions: over a HUD panel or while placing a building ghost it is
+      // a right-click (HUD fallback / placement cancel).
       sel = GameSelectionCount();
       if (sel < 0) {
         // Unmapped exe: keep the old grip=right-click first pass.
@@ -854,6 +856,13 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
           b.mouse = 1;
           b.allowDrag = false;
           gripHudRight = true;
+        } else if (GamePlacementActive()) {
+          // While a building ghost is active, right-click is the game's
+          // normal cancel gesture and keeps the villager selected; ESC would
+          // cancel and also clear the selection.
+          b.mouse = 1;
+          b.allowDrag = false;
+          gripPlacementRight = true;
         } else {
           b.deselect = true;
           b.mouse = -1;
@@ -865,7 +874,8 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
     else if (which == 0)
       SetLastAction(b.mouse == 1 ? "GO"
                                 : (uiLeft ? "UI_LEFT" : (placing ? "PLACE" : "SELECT")));
-    else SetLastAction(gripHudRight ? "HUD_RIGHT" : "RIGHT");
+    else SetLastAction(gripHudRight ? "HUD_RIGHT"
+                                    : (gripPlacementRight ? "PLACE_CANCEL" : "RIGHT"));
     int px = 0, py = 0;
     if (!b.deselect) {
       if (!PressPixel(px, py)) {
@@ -928,7 +938,11 @@ void UpdatePress(int which, bool now, const XrState& st, int hand) {
                                : (placing ? " (trigger PLACE left)"
                                           : " (trigger SELECT)")))
               : "",
-          (!b.posted && which == 1 && gripHudRight) ? " (grip HUD right)" : "");
+          (!b.posted && which == 1 && gripHudRight)
+              ? " (grip HUD right)"
+              : ((!b.posted && which == 1 && gripPlacementRight)
+                     ? " (grip placement right)"
+                     : ""));
     }
     return;
   }

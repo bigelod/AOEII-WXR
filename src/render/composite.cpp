@@ -15,6 +15,7 @@
 // Defined in d3d9_proxy.cpp: tells the StretchRect hook to ignore our own copy.
 extern "C" void AeSetOurStretch(int on);
 extern "C" int AeInGame();  // 1 = a match is running, 0 = menu
+extern "C" int AeSummaryActive();  // 1 = end-of-game overlay / score screen
 
 namespace wxr {
 namespace {
@@ -675,6 +676,7 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               "  \"unix_ms\": %llu,\n"
               "  \"mode\": \"%s\",\n"
               "  \"in_game\": %s,\n"
+              "  \"summary\": {\"active\": %s},\n"
               "  \"screen\": {\"backbuffer_w\": %u, \"backbuffer_h\": %u, "
               "\"frame_w\": %u, \"frame_h\": %u},\n"
               "  \"table\": {\"x\": %.3f, \"y\": %.3f, \"z\": %.3f, "
@@ -683,7 +685,8 @@ void WriteStatusIfDue(const XrState& st, const char* mode, bool inGame) {
               "\"fov_y\": %.1f},\n",
               __DATE__, __TIME__, static_cast<unsigned long>(GetCurrentProcessId()),
               timeBuf, static_cast<unsigned long long>(unixMs), mode,
-              inGame ? "true" : "false", g_bbW ? g_bbW : g_w,
+              inGame ? "true" : "false",
+              AeSummaryActive() ? "true" : "false", g_bbW ? g_bbW : g_w,
               g_bbH ? g_bbH : g_h, g_w, g_h, t.tableX, t.tableY, t.tableZ,
               t.tableYaw, t.tableScale, ctr[0], ctr[1], ctr[2], t.tableW,
               t.tableD, t.tableNear, t.eyeHeight, t.fovY);

@@ -19,6 +19,7 @@
 #include <mmsystem.h>   // timeBeginPeriod: 1 ms sleeps for the 72 Hz pump
 #include <d3d9.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "log.h"
@@ -561,6 +562,62 @@ DWORD g_presentSince = 0;  // sustained-presenting timer (the 800-wide match cas
 DWORD g_rateWindowStart = 0;
 long g_rateWindowBase = 0;
 float g_recentFps = 0.0f;  // presents in the last ~200 ms, short-window entry gate
+bool g_summaryMode = false;
+
+// End-of-game screens. The victory/defeat "Game over" overlay keeps
+// presenting at match resolution (1280x1024) forever, and the score summary
+// after Quit Current Game follows it, so presentation alone calls both a live
+// match. The game sets a flag when the match ends and clears it once a new
+// active game screen takes over:
+//   age2_x1.exe 1.0c: exe module base + 0x2B4E24 (absolute 0x6B4E24)
+//     0 in active play / pause / placement, 1 on the Game over overlay and on
+//     the score summary (verified 2026-12-31 with frame dumps in two processes:
+//     cheat "i r winner" -> Game over; Menu -> Quit Current Game -> Yes ->
+//     Achievements/Score screen).
+// A test/debug marker `aoe2wxr_summary.txt` with an integer overrides this
+// (0 = off, >0 = summary) so pc_test can exercise the flat transition without
+// ending a real match. Checked at most every 250 ms; the real flag is a single
+// memory read per tick.
+bool SummaryFlagActive() {
+  static DWORD lastMarkerPoll = 0;
+  static int markerVal = 0;
+  const DWORD now = GetTickCount();
+  if (now - lastMarkerPoll >= 250) {
+    lastMarkerPoll = now;
+    char m[MAX_PATH];
+    _snprintf_s(m, sizeof(m), _TRUNCATE, "%s\\aoe2wxr_summary.txt",
+                wxr::ModuleDir());
+    HANDLE h = CreateFileA(m, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    int v = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+      char b[32] = {0};
+      DWORD got = 0;
+      ReadFile(h, b, sizeof(b) - 1, &got, NULL);
+      CloseHandle(h);
+      v = atoi(b);
+      if (v < 0) v = 0;
+    }
+    if (v != markerVal) {
+      markerVal = v;
+      wxr::Log("summary: aoe2wxr_summary.txt override active=%d (test marker)",
+               v > 0 ? 1 : 0);
+    }
+  }
+  if (markerVal > 0) return true;
+
+  // Other executables (empires2.exe) have not been probed; do not read a
+  // random field at the wrong offset.
+  char mod[MAX_PATH] = {0};
+  if (GetModuleFileNameA(NULL, mod, MAX_PATH) <= 0) return false;
+  CharLowerA(mod);
+  if (!strstr(mod, "age2_x1")) return false;
+  HMODULE exe = GetModuleHandleA(NULL);
+  if (!exe) return false;
+  const volatile unsigned long* flag =
+      (const volatile unsigned long*)((unsigned char*)exe + 0x2B4E24u);
+  return *flag != 0;
+}
 
 void UpdatePresentationState() {
   const DWORD now = GetTickCount();
@@ -605,6 +662,8 @@ void UpdatePresentationState() {
   // movie 640x480, menu 800x600, match 1280x1024 (device) / 1920x1080
   // (desktop) / 1024x768 if configured so (sustained rule below).
   const bool menuMode = (g_srcW > 0 && g_srcW < 1280);
+  const bool summaryMode = SummaryFlagActive();
+  g_summaryMode = summaryMode;
 
   // Short-window present rate. A paused/menu game still presents the odd frame
   // (menu redraw/input) but not continuously; with only a quiet-time test a
@@ -652,8 +711,8 @@ void UpdatePresentationState() {
     // Enter TABLE only on a genuinely live frame stream: at least ~26 fps in
     // the short window (a 60 fps match easily passes; sparse menu frames and a
     // single Present do not), or the sustained 800-wide match rule.
-    if ((!menuMode && presenting && g_recentFps >= 26.0f) ||
-        sustainedPresent) {
+    if ((!menuMode && !summaryMode && presenting && g_recentFps >= 26.0f) ||
+        (!summaryMode && sustainedPresent)) {
       if (!g_enterArmedAt) g_enterArmedAt = now;
       if (now - g_enterArmedAt > 80) {
         g_inGame = true;
@@ -665,12 +724,15 @@ void UpdatePresentationState() {
       g_enterArmedAt = 0;
     }
   } else {
-    if ((menuMode && !sustainedPresent) || !presenting) {
+    if ((menuMode && !sustainedPresent) || summaryMode || !presenting) {
       if (!g_leaveArmedAt) g_leaveArmedAt = now;
       if (now - g_leaveArmedAt > 40) {
         g_inGame = false;
         g_enterArmedAt = 0;
-        if (menuMode)
+        if (summaryMode)
+          wxr::Log("mode: FLAT (%dx%d, end-game summary) - MODE_VR=0", g_srcW,
+                   g_srcH);
+        else if (menuMode)
           wxr::Log("mode: FLAT (%dx%d menu) - MODE_VR=0", g_srcW, g_srcH);
         else
           wxr::Log("mode: FLAT (%dx%d, no presents for %lu ms - modal/pause) "
@@ -684,6 +746,7 @@ void UpdatePresentationState() {
 }
 
 extern "C" int AeInGame() { return g_inGame ? 1 : 0; }
+extern "C" int AeSummaryActive() { return g_summaryMode ? 1 : 0; }
 
 HRESULT PresentFrame(IDirect3DDevice9* self, const RECT* src, const RECT* dst,
                      HWND wnd, const RGNDATA* dirty, bool fromGame) {

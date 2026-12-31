@@ -457,6 +457,20 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   Add-Result 'trigger placement left wire message' ([bool]($inMsgs | Where-Object { $_ -eq 'M,true,false,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
   $script:synth.SetButton(18, $false)
   Expect-Log 'pointer: LEFT click released at press pixel' 'trigger placement left click release' 3000 | Out-Null
+  Start-Sleep -Milliseconds 300
+
+  # 2e. While placing, GRIP on the map cancels with a RIGHT click (and keeps
+  #     the villager selected) instead of sending ESC to deselect.
+  Ensure-AimHit $p2x $p2y $fw $fh 'grip placement cancel' | Out-Null
+  $script:synth.ClearCaptures()
+  $script:synth.SetButton(12, $true)
+  $gpc = Expect-Log 'pointer: RIGHT down surface=GROUND pixel=\((\d+),(\d+)\) via INPUTAPI.*grip placement right' 'grip while placing sends right click' 3000
+  Add-Result 'grip while placing a building sends right-click cancel' ([bool]$gpc) ("down=" + $(if ($gpc) { $gpc.Value } else { 'none' }))
+  Start-Sleep -Milliseconds 80
+  $inMsgs = $script:synth.GetInputMessages()
+  Add-Result 'grip placement right wire message' ([bool]($inMsgs | Where-Object { $_ -eq 'M,false,true,false,false,false' })) ("messages=" + ($inMsgs -join '|'))
+  $script:synth.SetButton(12, $false)
+  Expect-Log 'pointer: RIGHT click released at press pixel' 'grip placement right click release' 3000 | Out-Null
   Set-Content -LiteralPath $markerPlacement -Value '0' -Encoding ASCII
   Start-Sleep -Milliseconds 300
 
@@ -725,6 +739,16 @@ function Invoke-PointerScenario([hashtable]$target, [string]$exeDir, [string]$ex
   $failedInput = [regex]::IsMatch($t, 'inputapi: .*FAILED')
   Add-Result 'no InputAPI send failures in log' (-not $failedInput) ("failed=" + $failedInput)
 
+  # End-of-game summary flag: the marker override (same code path as the real
+  # age2_x1 game-over/summary flag) must drop TABLE to FLAT and restore TABLE.
+  Set-Content -LiteralPath $markerSummary -Value '1' -Encoding ASCII
+  $sumFlat = Expect-Log 'mode: FLAT \(1280x1024, end-game summary\) - MODE_VR=0' 'summary flag drops TABLE to FLAT' 3000
+  Add-Result 'end-game summary forces FLAT' ([bool]$sumFlat) ("line=" + $(if ($sumFlat) { $sumFlat.Value.Trim() } else { 'none' }))
+  Set-Content -LiteralPath $markerSummary -Value '0' -Encoding ASCII
+  $sumBack = Expect-Log 'mode: TABLE \(1280x1024' 'summary cleared returns to TABLE' 4000
+  Add-Result 'clearing end-game summary returns TABLE' ([bool]$sumBack) ("line=" + $(if ($sumBack) { $sumBack.Value.Trim() } else { 'none' }))
+  Start-Sleep -Milliseconds 300
+
   # Left menu button (index 1) -> F10 (in-game main menu, owner remap). Done
   # last: F10 opens the game's main menu, which stops the match presenting and
   # drops the mod to flat/ posted channel, so no later TABLE-mode test applies.
@@ -818,6 +842,7 @@ try {
       $markerDblclick = Join-Path $exeDir 'aoe2wxr_dblclick.txt'
       $markerSelection = Join-Path $exeDir 'aoe2wxr_selection.txt'
       $markerPlacement = Join-Path $exeDir 'aoe2wxr_placement.txt'
+      $markerSummary = Join-Path $exeDir 'aoe2wxr_summary.txt'
       $markerFlat = Join-Path $exeDir 'aoe2wxr_flat.txt'
       $markerAnalysis = Join-Path $exeDir 'aoe2wxr_analysis.txt'
       $tableFile = Join-Path $exeDir 'aoe2wxr_table.txt'
@@ -827,6 +852,7 @@ try {
       Backup-File $markerDblclick $backupDir 'dblclick.txt' $files
       Backup-File $markerSelection $backupDir 'selection.txt' $files
       Backup-File $markerPlacement $backupDir 'placement.txt' $files
+      Backup-File $markerSummary $backupDir 'summary.txt' $files
       Backup-File $markerFlat $backupDir 'flat.txt' $files
       Backup-File $markerAnalysis $backupDir 'analysis.txt' $files
       Backup-File $tableFile $backupDir 'table.txt' $files
@@ -834,9 +860,10 @@ try {
       # Start from clean transient state for this title. Selection stays
       # pinned to 0 by the test marker (the real skirmish may select a unit
       # from our injected clicks); tests that need a selection write 1.
-      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerPlacement, $markerFlat, $markerAnalysis -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $markerFreerun, $markerVerbose, $markerClicks, $markerDblclick, $markerSelection, $markerPlacement, $markerSummary, $markerFlat, $markerAnalysis -Force -ErrorAction SilentlyContinue
       Set-Content -LiteralPath $markerSelection -Value '0' -Encoding ASCII
       Set-Content -LiteralPath $markerPlacement -Value '0' -Encoding ASCII
+      Set-Content -LiteralPath $markerSummary -Value '0' -Encoding ASCII
       New-Item -ItemType File -Path $markerFreerun -Force | Out-Null
       New-Item -ItemType File -Path $markerVerbose -Force | Out-Null
       if ($Scenario -eq 'pointer') {

@@ -1,24 +1,35 @@
 # State of play – 2026-12-31 update (detail below is the 2026-12-19 refresh)
 
+**2026-12-31 09:45 (owner answers + end-game summary detection; see WORKLOG):**
+- **GRIP while placing now right-clicks to cancel** (`PLACE_CANCEL`, log
+  `(grip placement right)`), keeping the villager selected; normal map GRIP
+  still deselects via ESC when selection > 0; HUD GRIP right-click unchanged.
+- **End-of-game summary flag found and wired** (`src/d3d9_proxy.cpp`):
+  `age2_x1.exe` 1.0c `exe base + 0x2B4E24` (absolute 0x6B4E24) is 1 on the
+  1280x1024 victory/Game-over overlay and the 800x600 Achievements/Score screen,
+  0 in active play/pause/placement, cleared on Play Again. `UpdatePresentationState`
+  forces FLAT with `mode: FLAT (... end-game summary) - MODE_VR=0`; status JSON
+  adds `summary.active`. Verified live with raw-frame dumps through cheat
+  `i r winner` -> Quit Current Game -> Yes -> Achievements -> Play Again, then
+  active TABLE restored.
+- **Pause/menu flicker** fixed earlier by the short-window present-rate gate
+  (`g_recentFps >= 26`) before entering TABLE; F10 pause stays FLAT with no
+  toggles,
+  Escape resumes TABLE.
+- **Building placement detection** (`age2_x1` 1.0c `exe + 0x3912A0` -> UI object,
+  `UI + 0x1E4 == 7`; G command mode is 113 and must not match). In-game trigger
+  while placing sends LEFT click (`PLACE`, log `(trigger PLACE left)`, no drag).
+  `aoe2wxr_placement.txt` and `aoe2wxr_summary.txt` are pc_test-only overrides;
+  owner confirmed B hotkey is only for automation, so the gameplay key filter
+  stays blocked (Enter/Space/X/Y/A/B).
+- Final PC DLL `51AEB254...` (267,264 B) deployed to both PC copy folders;
+  `pc_test pointer -Title x1` **123/123 PASS** including placement trigger,
+  grip placement cancel, and summary FLAT/restore checks. **Not yet
+  PCVR/device-verified by owner**; device staging remains older.
+
 **2026-12-31 01:00 (pause flicker + placement trigger; see WORKLOG):**
-- **Pause/menu flicker fixed** in `src/d3d9_proxy.cpp`: short-window (~200 ms)
-  present-rate gate (`g_recentFps >= 26`) before entering TABLE, so a single
-  sparse pause-menu present no longer flips back to the 3D table. Verified live
-  on PC across a fresh start: F10 pause logs FLAT once and stays flat >3 s with
-  zero toggles; Escape resume logs TABLE. End-of-game summary still needs owner
-  verification.
-- **Building placement detection wired into pointer trigger:** `age2_x1` 1.0c
-  `exe + 0x3912A0` -> UI/cursor object; `UI + 0x1E4 == 7` while placing a
-  building ghost (house/logging/mining all 7; command G mode is 113 and must
-  not match). Verified across multiple game sessions and via fresh live
-  `aoe2wxr_status.json` checks. In-game trigger over the map while placing now
-  sends a **LEFT click** (`PLACE`, log `(trigger PLACE left)`, no drag-select)
-  instead of GO/right-click; HUD and GRIP rules unchanged. `aoe2wxr_placement.txt`
-  is a pc_test-only override; status JSON now includes `placement`.
-- Final PC DLL `C89B6368...` (266,240 B) deployed to both PC copy folders;
-  `pc_test pointer -Title x1` **114/114 PASS** including placement trigger
-  tests. **Not yet PCVR/device-verified by owner**; device staging remains
-  older. Committed after this update.
+- Pause/menu flicker fixed by the short-window present-rate gate; building
+  placement trigger wired to left click; 114/114 pc_test (superseded by 123/123).
 
 **2026-12-29 later (agent analysis tooling; see WORKLOG 16:30-16:45):**
 - Mod: optional `aoe2wxr_status.json` (gated by `aoe2wxr_analysis.txt`, off by
